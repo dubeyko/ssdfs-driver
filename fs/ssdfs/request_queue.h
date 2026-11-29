@@ -86,25 +86,27 @@ enum {
 	SSDFS_COMMIT_LOG_NOW,			/* 0x1B */
 	SSDFS_START_MIGRATION_NOW,		/* 0x1C */
 	SSDFS_INVALIDATE_EXTENT,		/* 0x1D */
-	SSDFS_UPDATE_CMD_MAX,			/* 0x1E */
-	SSDFS_BTREE_NODE_DIFF,			/* 0x1F */
-	SSDFS_USER_DATA_DIFF,			/* 0x20 */
-	SSDFS_DIFF_ON_WRITE_MAX,		/* 0x21 */
-	SSDFS_COPY_PAGE,			/* 0x22 */
-	SSDFS_COPY_PRE_ALLOC_PAGE,		/* 0x23 */
-	SSDFS_MIGRATE_RANGE,			/* 0x24 */
-	SSDFS_MIGRATE_PRE_ALLOC_PAGE,		/* 0x25 */
-	SSDFS_MIGRATE_FRAGMENT,			/* 0x26 */
-	SSDFS_COLLECT_GARBAGE_CMD_MAX,		/* 0x27 */
-	SSDFS_FSCK_CHECK_LOG_METADATA,		/* 0x28 */
-	SSDFS_FSCK_PAYLOAD_SCRUBBING,		/* 0x29 */
-	SSDFS_FSCK_CHECK_METADATA_IN_PAYLOAD,	/* 0x2A */
-	SSDFS_FSCK_RECOVER_METADATA,		/* 0x2B */
-	SSDFS_FSCK_RECOVER_USER_DATA,		/* 0x2C */
-	SSDFS_FSCK_CMD_MAX,			/* 0x2D */
-	SSDFS_FSCK_ERASE_RE_WRITE_SB_SNAP_SEG,	/* 0x2E */
-	SSDFS_GLOBAL_FSCK_CMD_MAX,		/* 0x2F */
-	SSDFS_KNOWN_CMD_MAX,			/* 0x30 */
+	SSDFS_SYNC_FS,				/* 0x1E */
+	SSDFS_FSYNC,				/* 0x1F */
+	SSDFS_UPDATE_CMD_MAX,			/* 0x20 */
+	SSDFS_BTREE_NODE_DIFF,			/* 0x21 */
+	SSDFS_USER_DATA_DIFF,			/* 0x22 */
+	SSDFS_DIFF_ON_WRITE_MAX,		/* 0x23 */
+	SSDFS_COPY_PAGE,			/* 0x24 */
+	SSDFS_COPY_PRE_ALLOC_PAGE,		/* 0x25 */
+	SSDFS_MIGRATE_RANGE,			/* 0x26 */
+	SSDFS_MIGRATE_PRE_ALLOC_PAGE,		/* 0x27 */
+	SSDFS_MIGRATE_FRAGMENT,			/* 0x28 */
+	SSDFS_COLLECT_GARBAGE_CMD_MAX,		/* 0x29 */
+	SSDFS_FSCK_CHECK_LOG_METADATA,		/* 0x2A */
+	SSDFS_FSCK_PAYLOAD_SCRUBBING,		/* 0x2B */
+	SSDFS_FSCK_CHECK_METADATA_IN_PAYLOAD,	/* 0x2C */
+	SSDFS_FSCK_RECOVER_METADATA,		/* 0x2D */
+	SSDFS_FSCK_RECOVER_USER_DATA,		/* 0x2E */
+	SSDFS_FSCK_CMD_MAX,			/* 0x2F */
+	SSDFS_FSCK_ERASE_RE_WRITE_SB_SNAP_SEG,	/* 0x30 */
+	SSDFS_GLOBAL_FSCK_CMD_MAX,		/* 0x31 */
+	SSDFS_KNOWN_CMD_MAX,			/* 0x32 */
 };
 
 /*
@@ -161,6 +163,7 @@ struct ssdfs_logical_extent {
  * @class: request class
  * @cmd: request command
  * @type: request type
+ * @create_cno: request creation checkpoint
  * @refs_count: reference counter
  * @flags: request flags
  * @block_size: block size in bytes
@@ -170,6 +173,7 @@ struct ssdfs_request_internal_data {
 	int class;
 	int cmd;
 	int type;
+	u64 create_cno;
 	atomic_t refs_count;
 	u32 flags;
 	u32 block_size;
@@ -509,6 +513,7 @@ void ssdfs_request_prepare_logical_extent(u64 ino,
  */
 static inline
 void ssdfs_request_prepare_internal_data(int class, int cmd, int type,
+					 u64 create_cno,
 					 struct ssdfs_segment_request *req)
 {
 #ifdef CONFIG_SSDFS_DEBUG
@@ -523,6 +528,7 @@ void ssdfs_request_prepare_internal_data(int class, int cmd, int type,
 	req->private.class = class;
 	req->private.cmd = cmd;
 	req->private.type = type;
+	req->private.create_cno = create_cno;
 }
 
 /*
@@ -740,6 +746,148 @@ bool is_request_command_valid(int class, int cmd)
 	}
 
 	return is_valid;
+}
+
+/*
+ * is_ssdfs_sync_request() - check that request is SYNC_FS/FSYNC request
+ * @req: segment request
+ */
+static inline
+bool is_ssdfs_sync_request(struct ssdfs_segment_request *req)
+{
+	if (req->private.class != SSDFS_PEB_UPDATE_REQ)
+		return false;
+
+	switch (req->private.cmd) {
+	case SSDFS_SYNC_FS:
+	case SSDFS_FSYNC:
+		return true;
+
+	default:
+		/* do nothing */
+		break;
+	}
+
+	return false;
+}
+
+/*
+ * ssdfs_sync_requests_counter_init() - initialize syncfs/fsync counter
+ * @ptr: syncfs/fsync requests counter
+ */
+static inline
+void ssdfs_sync_requests_counter_init(struct ssdfs_sync_requests_counter *ptr)
+{
+	atomic64_set(&ptr->count, 0);
+	init_waitqueue_head(&ptr->wait_queue);
+}
+
+/*
+ * has_unfinished_sync_requests() - check that unfinished requests exist
+ * @ptr: syncfs/fsync requests counter
+ */
+static inline
+bool has_unfinished_sync_requests(struct ssdfs_sync_requests_counter *ptr)
+{
+	return atomic64_read(&ptr->count) > 0;
+}
+
+/*
+ * ssdfs_account_sync_request() - account syncfs/fsync request
+ * @fsi: pointer on shared file system object
+ * @req: SYNC_FS/FSYNC request
+ */
+static inline
+void ssdfs_account_sync_request(struct ssdfs_fs_info *fsi,
+				struct ssdfs_segment_request *req)
+{
+	s64 count;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi || !req);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (!is_ssdfs_sync_request(req)) {
+		SSDFS_WARN("unexpected request: class %#x, cmd %#x\n",
+			   req->private.class, req->private.cmd);
+		return;
+	}
+
+	count = atomic64_inc_return(&fsi->syncfs_reqs.count);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("req %p, cmd %#x, sync_requests %lld\n",
+		  req, req->private.cmd, count);
+#endif /* CONFIG_SSDFS_DEBUG */
+}
+
+/*
+ * ssdfs_forget_sync_request() - forget syncfs/fsync request
+ * @fsi: pointer on shared file system object
+ * @req: SYNC_FS/FSYNC request
+ *
+ * This method decrements the counter of syncfs/fsync requests
+ * and wakes up waiters when the counter drops to zero.
+ * The method has to be called only once for every request:
+ * when the request has been finished or removed from the queue.
+ */
+static inline
+void ssdfs_forget_sync_request(struct ssdfs_fs_info *fsi,
+			       struct ssdfs_segment_request *req)
+{
+	struct ssdfs_sync_requests_counter *ptr;
+	s64 count;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi || !req);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (!is_ssdfs_sync_request(req))
+		return;
+
+	ptr = &fsi->syncfs_reqs;
+
+	count = atomic64_dec_return(&ptr->count);
+	if (count < 0) {
+		SSDFS_WARN("invalid sync requests counter: "
+			   "cmd %#x, count %lld\n",
+			   req->private.cmd, count);
+		atomic64_set(&ptr->count, 0);
+		count = 0;
+	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("req %p, cmd %#x, sync_requests %lld\n",
+		  req, req->private.cmd, count);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (count == 0)
+		wake_up_all(&ptr->wait_queue);
+}
+
+/*
+ * ssdfs_wait_unfinished_sync_requests() - wait the end of syncfs/fsync
+ * @fsi: pointer on shared file system object
+ *
+ * This method waits until all syncfs/fsync requests
+ * have been processed by flush threads.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERESTARTSYS     - waiting has been interrupted by fatal signal.
+ */
+static inline
+int ssdfs_wait_unfinished_sync_requests(struct ssdfs_fs_info *fsi)
+{
+	struct ssdfs_sync_requests_counter *ptr = &fsi->syncfs_reqs;
+
+	if (!has_unfinished_sync_requests(ptr))
+		return 0;
+
+	return wait_event_killable(ptr->wait_queue,
+				   !has_unfinished_sync_requests(ptr));
 }
 
 /*

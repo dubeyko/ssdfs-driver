@@ -644,7 +644,8 @@ int ssdfs_current_segment_add(struct ssdfs_current_segment *cur_seg,
 
 	cur_seg->real_seg = si;
 	cur_seg->seg_id = si->seg_id;
-	fsi->cur_segs->seg_ids[cur_seg->type] = cpu_to_le64(si->seg_id);
+	WRITE_ONCE(fsi->cur_segs->seg_ids[cur_seg->type],
+		   cpu_to_le64(si->seg_id));
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("segment %llu added as current segment: seg_type %#x\n",
@@ -697,7 +698,8 @@ void ssdfs_current_segment_remove(struct ssdfs_current_segment *cur_seg)
 	ssdfs_segment_put_object(cur_seg->real_seg);
 	cur_seg->real_seg = NULL;
 	cur_seg->seg_id = U64_MAX;
-	fsi->cur_segs->seg_ids[cur_seg->type] = cpu_to_le64(U64_MAX);
+	WRITE_ONCE(fsi->cur_segs->seg_ids[cur_seg->type],
+		   cpu_to_le64(U64_MAX));
 }
 
 /******************************************************************************

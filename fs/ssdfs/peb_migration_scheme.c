@@ -552,6 +552,7 @@ repeat_valid_blocks_processing:
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_COLLECT_GARBAGE_REQ,
 					    SSDFS_COPY_PAGE,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -738,6 +739,7 @@ int ssdfs_peb_migrate_pre_alloc_blocks_range(struct ssdfs_segment_info *si,
 		ssdfs_request_prepare_internal_data(SSDFS_PEB_COLLECT_GARBAGE_REQ,
 						    SSDFS_COPY_PRE_ALLOC_PAGE,
 						    SSDFS_REQ_SYNC,
+						    ssdfs_current_cno(si->fsi->sb),
 						    req);
 		ssdfs_request_define_segment(si->seg_id, req);
 

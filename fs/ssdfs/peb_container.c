@@ -643,6 +643,7 @@ static
 int ssdfs_create_clean_peb_container(struct ssdfs_peb_container *pebc,
 				     int selected_peb)
 {
+	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_blk_bmap *peb_blkbmap;
 	struct ssdfs_segment_request *req;
 	int command;
@@ -663,6 +664,7 @@ int ssdfs_create_clean_peb_container(struct ssdfs_peb_container *pebc,
 		  selected_peb);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	fsi = pebc->parent_si->fsi;
 	command = SSDFS_READ_BLK_BMAP_INIT_CLEAN_PEB;
 
 	req = ssdfs_request_alloc();
@@ -674,7 +676,7 @@ int ssdfs_create_clean_peb_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_clean_peb_obj;
 	}
 
-	ssdfs_request_init(req, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req, fsi->pagesize);
 	/* read thread puts request */
 	ssdfs_get_request(req);
 	/* it needs to be sure that request will be not freed */
@@ -682,6 +684,7 @@ int ssdfs_create_clean_peb_container(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req);
@@ -812,6 +815,7 @@ static
 int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 				     int selected_peb)
 {
+	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_info *pebi = NULL;
 	struct ssdfs_peb_blk_bmap *peb_blkbmap;
 	struct ssdfs_segment_request *req1, *req2, *req3, *req4, *req5;
@@ -835,6 +839,8 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 		  selected_peb);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	fsi = pebc->parent_si->fsi;
+
 	if (selected_peb == SSDFS_SRC_PEB)
 		command = SSDFS_READ_SRC_ALL_LOG_HEADERS;
 	else if (selected_peb == SSDFS_DST_PEB)
@@ -853,7 +859,7 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_using_peb_obj;
 	}
 
-	ssdfs_request_init(req1, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req1, fsi->pagesize);
 	/* read thread puts request */
 	ssdfs_get_request(req1);
 	/* it needs to be sure that request will be not freed */
@@ -861,6 +867,7 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req1);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req1);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req1);
@@ -883,16 +890,16 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req1);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_using_peb_obj;
 	}
 
-	ssdfs_request_init(req2, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req2, fsi->pagesize);
 	ssdfs_get_request(req2);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req2);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req2);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req2);
@@ -909,17 +916,18 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 			SSDFS_ERR("fail to allocate segment request: err %d\n",
 				  err);
 			ssdfs_put_request(req1);
-			ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
+			ssdfs_requests_queue_remove_all(fsi,
 							&pebc->read_rq,
 							-ERANGE);
 			goto fail_create_using_peb_obj;
 		}
 
-		ssdfs_request_init(req3, pebc->parent_si->fsi->pagesize);
+		ssdfs_request_init(req3, fsi->pagesize);
 		ssdfs_get_request(req3);
 		ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 						    command,
 						    SSDFS_REQ_ASYNC,
+						    ssdfs_current_cno(fsi->sb),
 						    req3);
 		ssdfs_request_define_segment(pebc->parent_si->seg_id, req3);
 		ssdfs_account_user_data_read_request(pebc->parent_si, req3);
@@ -935,17 +943,18 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 			SSDFS_ERR("fail to allocate segment request: err %d\n",
 				  err);
 			ssdfs_put_request(req1);
-			ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
+			ssdfs_requests_queue_remove_all(fsi,
 							&pebc->read_rq,
 							-ERANGE);
 			goto fail_create_using_peb_obj;
 		}
 
-		ssdfs_request_init(req4, pebc->parent_si->fsi->pagesize);
+		ssdfs_request_init(req4, fsi->pagesize);
 		ssdfs_get_request(req4);
 		ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 						    command,
 						    SSDFS_REQ_ASYNC,
+						    ssdfs_current_cno(fsi->sb),
 						    req4);
 		ssdfs_request_define_segment(pebc->parent_si->seg_id, req4);
 		ssdfs_account_user_data_read_request(pebc->parent_si, req4);
@@ -969,16 +978,16 @@ int ssdfs_create_using_peb_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req1);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_using_peb_obj;
 	}
 
-	ssdfs_request_init(req5, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req5, fsi->pagesize);
 	ssdfs_get_request(req5);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req5);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req5);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req5);
@@ -1217,6 +1226,7 @@ static
 int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 				    int selected_peb)
 {
+	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_blk_bmap *peb_blkbmap;
 	struct ssdfs_segment_request *req1, *req2, *req3;
 	int command;
@@ -1234,6 +1244,8 @@ int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 		  selected_peb);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	fsi = pebc->parent_si->fsi;
+
 	if (selected_peb == SSDFS_SRC_PEB)
 		command = SSDFS_READ_SRC_ALL_LOG_HEADERS;
 	else if (selected_peb == SSDFS_DST_PEB)
@@ -1250,7 +1262,7 @@ int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_used_peb_obj;
 	}
 
-	ssdfs_request_init(req1, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req1, fsi->pagesize);
 	/* read thread puts request */
 	ssdfs_get_request(req1);
 	/* it needs to be sure that request will be not freed */
@@ -1258,6 +1270,7 @@ int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req1);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req1);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req1);
@@ -1278,16 +1291,16 @@ int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req1);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_used_peb_obj;
 	}
 
-	ssdfs_request_init(req2, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req2, fsi->pagesize);
 	ssdfs_get_request(req2);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req2);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req2);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req2);
@@ -1308,16 +1321,16 @@ int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req1);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_used_peb_obj;
 	}
 
-	ssdfs_request_init(req3, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req3, fsi->pagesize);
 	ssdfs_get_request(req3);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req3);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req3);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req3);
@@ -1337,8 +1350,7 @@ int ssdfs_create_used_peb_container(struct ssdfs_peb_container *pebc,
 		}
 
 		ssdfs_put_request(req1);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_used_peb_obj;
 	}
 
@@ -1514,6 +1526,7 @@ static
 int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 					  int selected_peb)
 {
+	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_blk_bmap *peb_blkbmap;
 	struct ssdfs_segment_request *req1, *req2, *req3, *req4;
 	int command;
@@ -1531,6 +1544,8 @@ int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 		  selected_peb);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	fsi = pebc->parent_si->fsi;
+
 	if (selected_peb == SSDFS_SRC_AND_DST_PEB)
 		command = SSDFS_READ_SRC_ALL_LOG_HEADERS;
 	else
@@ -1545,11 +1560,12 @@ int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req1, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req1, fsi->pagesize);
 	ssdfs_get_request(req1);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req1);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req1);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req1);
@@ -1570,7 +1586,7 @@ int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req2, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req2, fsi->pagesize);
 	/* read thread puts request */
 	ssdfs_get_request(req2);
 	/* it needs to be sure that request will be not freed */
@@ -1578,6 +1594,7 @@ int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req2);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req2);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req2);
@@ -1596,16 +1613,16 @@ int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req3, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req3, fsi->pagesize);
 	ssdfs_get_request(req3);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req3);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req3);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req3);
@@ -1624,16 +1641,16 @@ int ssdfs_create_pre_dirty_used_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req4, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req4, fsi->pagesize);
 	ssdfs_get_request(req4);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req4);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req4);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req4);
@@ -1763,6 +1780,7 @@ static
 int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 					int selected_peb)
 {
+	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_blk_bmap *peb_blkbmap;
 	struct ssdfs_segment_request *req1, *req2, *req3, *req4;
 	int command;
@@ -1780,6 +1798,8 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 		  selected_peb);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	fsi = pebc->parent_si->fsi;
+
 	if (selected_peb == SSDFS_SRC_AND_DST_PEB)
 		command = SSDFS_READ_SRC_LAST_LOG_FOOTER;
 	else
@@ -1794,11 +1814,12 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_dirty_using_peb_obj;
 	}
 
-	ssdfs_request_init(req1, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req1, fsi->pagesize);
 	ssdfs_get_request(req1);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req1);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req1);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req1);
@@ -1819,7 +1840,7 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_dirty_using_peb_obj;
 	}
 
-	ssdfs_request_init(req2, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req2, fsi->pagesize);
 	/* read thread puts request */
 	ssdfs_get_request(req2);
 	/* it needs to be sure that request will be not freed */
@@ -1827,6 +1848,7 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req2);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req2);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req2);
@@ -1845,16 +1867,16 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_using_peb_obj;
 	}
 
-	ssdfs_request_init(req3, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req3, fsi->pagesize);
 	ssdfs_get_request(req3);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req3);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req3);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req3);
@@ -1873,16 +1895,16 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_using_peb_obj;
 	}
 
-	ssdfs_request_init(req4, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req4, fsi->pagesize);
 	ssdfs_get_request(req4);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req4);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req4);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req4);
@@ -1902,8 +1924,7 @@ int ssdfs_create_dirty_using_container(struct ssdfs_peb_container *pebc,
 		}
 
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_using_peb_obj;
 	}
 
@@ -2012,6 +2033,7 @@ static
 int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 				      int selected_peb)
 {
+	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_blk_bmap *peb_blkbmap;
 	struct ssdfs_segment_request *req1, *req2, *req3, *req4;
 	int command;
@@ -2029,6 +2051,8 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 		  selected_peb);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	fsi = pebc->parent_si->fsi;
+
 	if (selected_peb == SSDFS_SRC_AND_DST_PEB)
 		command = SSDFS_READ_SRC_LAST_LOG_FOOTER;
 	else
@@ -2043,11 +2067,12 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req1, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req1, fsi->pagesize);
 	ssdfs_get_request(req1);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req1);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req1);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req1);
@@ -2068,7 +2093,7 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req2, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req2, fsi->pagesize);
 	/* read thread puts request */
 	ssdfs_get_request(req2);
 	/* it needs to be sure that request will be not freed */
@@ -2076,6 +2101,7 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req2);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req2);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req2);
@@ -2094,16 +2120,16 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req3, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req3, fsi->pagesize);
 	ssdfs_get_request(req3);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req3);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req3);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req3);
@@ -2122,16 +2148,16 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 		SSDFS_ERR("fail to allocate segment request: err %d\n",
 			  err);
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_used_peb_obj;
 	}
 
-	ssdfs_request_init(req4, pebc->parent_si->fsi->pagesize);
+	ssdfs_request_init(req4, fsi->pagesize);
 	ssdfs_get_request(req4);
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    command,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req4);
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req4);
 	ssdfs_account_user_data_read_request(pebc->parent_si, req4);
@@ -2151,8 +2177,7 @@ int ssdfs_create_dirty_used_container(struct ssdfs_peb_container *pebc,
 		}
 
 		ssdfs_put_request(req2);
-		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
-						&pebc->read_rq, -ERANGE);
+		ssdfs_requests_queue_remove_all(fsi, &pebc->read_rq, -ERANGE);
 		goto fail_create_dirty_used_peb_obj;
 	}
 
@@ -3072,6 +3097,7 @@ int ssdfs_peb_container_create(struct ssdfs_fs_info *fsi,
 
 			tbl = si->blk2off_table;
 			err = ssdfs_blk2off_table_partial_clean_init(tbl,
+								     si->seg_id,
 								     peb_index);
 			if (unlikely(err)) {
 				SSDFS_ERR("fail to initialize blk2off table: "

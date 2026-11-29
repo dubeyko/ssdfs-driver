@@ -1132,6 +1132,7 @@ int ssdfs_xattr_read_external_blob(struct ssdfs_fs_info *fsi,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGES_READAHEAD,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	table = si->blk2off_table;

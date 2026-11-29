@@ -1463,6 +1463,7 @@ int ssdfs_inodes_btree_delete_range(struct ssdfs_inodes_btree_info *tree,
 {
 	struct ssdfs_btree_search *search;
 	struct ssdfs_inodes_btree_range *range;
+	u64 start_hash;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1551,8 +1552,10 @@ unlock_tree:
 
 	ssdfs_free_inodes_range_init(range);
 
+	start_hash = search->request.start.hash;
+
 	range->node_id = search->node.id;
-	range->area.start_hash = search->request.start.hash;
+	range->area.start_hash = start_hash;
 	range->area.start_index = search->result.start_index;
 	range->area.count = count;
 
@@ -1566,13 +1569,16 @@ unlock_tree:
 		  range->area.count);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	/*
+	 * The range can be taken from the queue and freed by
+	 * ssdfs_inodes_btree_allocate() as soon as it has been
+	 * added. Don't touch it after that.
+	 */
 	ssdfs_free_inodes_queue_add_head(&tree->free_inodes_queue, range);
 
 	spin_lock(&tree->lock);
-	if (range->area.start_hash > tree->last_free_ino) {
-		tree->last_free_ino =
-			range->area.start_hash + range->area.count;
-	}
+	if (start_hash > tree->last_free_ino)
+		tree->last_free_ino = start_hash + count;
 	spin_unlock(&tree->lock);
 
 finish_delete_inodes_range:

@@ -98,19 +98,21 @@ struct ssdfs_thread_call_stack {
  * struct ssdfs_thread_state - PEB container's thread state
  * @state: current state of the thread
  * @req: pointer on segment request
- * @postponed_req: pointer on postponed segment request
+ * @commit_wait_reqs: processed requests waiting for the log commit
  * @skip_finish_flush_request: should commit skip the finish request?
  * @has_extent_been_invalidated: has been extent invalidated?
  * @has_migration_check_requested: has migration check been requested?
+ * @syncfs_cno: syncfs or fsync event checkpoint
  * @err: current error
  */
 struct ssdfs_thread_state {
 #define SSDFS_THREAD_UNKNOWN_STATE	(-1)
 	int state;
 	struct ssdfs_segment_request *req;
-	struct ssdfs_segment_request *postponed_req;
+	struct list_head commit_wait_reqs;
 	bool has_extent_been_invalidated;
 	bool has_migration_check_requested;
+	u64 syncfs_cno;
 	int err;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -308,9 +310,10 @@ void SSDFS_THREAD_STATE_INIT(struct ssdfs_thread_state *thread_state)
 {
 	thread_state->state = SSDFS_THREAD_UNKNOWN_STATE;
 	thread_state->req = NULL;
-	thread_state->postponed_req = NULL;
+	INIT_LIST_HEAD(&thread_state->commit_wait_reqs);
 	thread_state->has_extent_been_invalidated = false;
 	thread_state->has_migration_check_requested = false;
+	thread_state->syncfs_cno = U64_MAX;
 	thread_state->err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG

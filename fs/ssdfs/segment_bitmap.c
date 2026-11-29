@@ -882,6 +882,7 @@ int ssdfs_segbmap_issue_peb_init_request(struct ssdfs_segment_bmap *segbmap,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_INIT_SEGBMAP,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_peb_read_request_cno(pebc);
 	ssdfs_requests_queue_add_tail(&pebc->read_rq, req);

@@ -1036,9 +1036,10 @@ int ssdfs_maptbl_segment_init(struct ssdfs_peb_mapping_table *tbl,
 						   req);
 
 		ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
-						    SSDFS_READ_INIT_MAPTBL,
-						    SSDFS_REQ_ASYNC,
-						    req);
+						SSDFS_READ_INIT_MAPTBL,
+						SSDFS_REQ_ASYNC,
+						ssdfs_current_cno(si->fsi->sb),
+						req);
 		ssdfs_peb_read_request_cno(pebc);
 		ssdfs_requests_queue_add_tail(&pebc->read_rq, req);
 	}
@@ -2775,7 +2776,21 @@ retrive_dirty_folios:
 					     SSDFS_DIRTY_FOLIO_TAG,
 					     tbl->fragment_folios,
 					     &batch);
-	if (unlikely(err)) {
+	if (err == -ENOENT) {
+		/*
+		 * The folio array is clean: there is nothing
+		 * (or nothing more) to write.
+		 */
+		err = 0;
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("folio array is clean: "
+			  "fragment_index %u, start %lu, end %lu, "
+			  "flush_req_count %u\n",
+			  fragment_index, folio_index, end,
+			  fdesc->flush_req_count);
+#endif /* CONFIG_SSDFS_DEBUG */
+		goto finish_fragment_update;
+	} else if (unlikely(err)) {
 		SSDFS_ERR("fail to find dirty folios: "
 			  "fragment_index %u, start %lu, "
 			  "end %lu, err %d\n",
@@ -3018,9 +3033,21 @@ fail_issue_fragment_updates:
 
 finish_fragment_update:
 	if (!err) {
+		int new_state = SSDFS_MAPTBL_FRAG_TOWRITE;
+
+		/*
+		 * No flush request has been issued: the fragment
+		 * has nothing to write. The TOWRITE state means
+		 * that flush requests have been issued and need
+		 * to be waited and committed. Make the fragment
+		 * clean instead.
+		 */
+		if (fdesc->flush_req_count == 0)
+			new_state = SSDFS_MAPTBL_FRAG_INITIALIZED;
+
 		state = atomic_cmpxchg(&fdesc->state,
 					SSDFS_MAPTBL_FRAG_DIRTY,
-					SSDFS_MAPTBL_FRAG_TOWRITE);
+					new_state);
 		if (state != SSDFS_MAPTBL_FRAG_DIRTY) {
 			err = -ERANGE;
 			SSDFS_ERR("invalid fragment state %#x\n", state);

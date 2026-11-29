@@ -2670,7 +2670,7 @@ int ssdfs_process_used_translation_extent(struct ssdfs_blk2off_init *portion,
 
 		if (blk_state < 0) {
 			SSDFS_ERR("fail to detect block %u state: "
-				  "err %d\n", cur_blk, err);
+				  "err %d\n", cur_blk, blk_state);
 			BUG();
 		}
 
@@ -2737,6 +2737,108 @@ finish_process_fragment:
 
 	return 0;
 }
+
+#ifdef CONFIG_SSDFS_DEBUG
+/*
+ * ssdfs_show_blk_bmap_state_issue() - show block bitmap details
+ * @blk_bmap: block bitmap object
+ * @name: name of block bitmap (source or destination)
+ * @blk: logical block index
+ */
+static
+void ssdfs_show_blk_bmap_state_issue(struct ssdfs_block_bmap *blk_bmap,
+				     const char *name, u32 blk)
+{
+	int blk_state;
+	int err;
+
+	if (!blk_bmap) {
+		SSDFS_ERR("%s block bitmap is absent\n", name);
+		return;
+	}
+
+	err = ssdfs_block_bmap_lock(blk_bmap);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to lock %s block bitmap: err %d\n",
+			  name, err);
+		return;
+	}
+
+	blk_state = ssdfs_get_block_state(blk_bmap, blk);
+
+	SSDFS_ERR("%s block bitmap: items_capacity %zu, "
+		  "allocation_pool %zu, metadata_items %u, "
+		  "used_blks %u, invalid_blks %u, flags %#x, "
+		  "blk %u, blk_state %d\n",
+		  name, blk_bmap->items_capacity,
+		  blk_bmap->allocation_pool,
+		  blk_bmap->metadata_items,
+		  blk_bmap->used_blks,
+		  blk_bmap->invalid_blks,
+		  atomic_read(&blk_bmap->flags),
+		  blk, blk_state);
+
+	ssdfs_block_bmap_unlock(blk_bmap);
+}
+
+/*
+ * ssdfs_show_free_blk_state_issue() - show details of block state issue
+ * @portion: pointer on portion init environment
+ * @blk: logical block index
+ * @blk_state: block state (or error code) from the block bitmap
+ *
+ * The state of freed logical block cannot be detected by
+ * the block bitmap of PEB that is initialized. Show the state of
+ * PEB container and source/destination block bitmaps.
+ */
+static
+void ssdfs_show_free_blk_state_issue(struct ssdfs_blk2off_init *portion,
+				     u32 blk, int blk_state)
+{
+	struct ssdfs_peb_info *pebi = portion->pebi;
+	struct ssdfs_peb_container *pebc = pebi->pebc;
+	struct ssdfs_segment_blk_bmap *seg_blkbmap;
+	struct ssdfs_peb_blk_bmap *peb_blkbmap;
+
+	seg_blkbmap = &pebc->parent_si->blk_bmap;
+
+	SSDFS_ERR("fail to detect block %u state: "
+		  "seg %llu, peb_index %u, peb %llu (%s), "
+		  "items_state %#x, src_peb %llu, dst_peb %llu, "
+		  "err %d\n",
+		  blk, pebc->parent_si->seg_id,
+		  pebi->peb_index, pebi->peb_id,
+		  pebc->dst_peb && pebc->dst_peb->peb_id == pebi->peb_id ?
+			"destination" : "source",
+		  atomic_read(&pebc->items_state),
+		  pebc->src_peb ? pebc->src_peb->peb_id : U64_MAX,
+		  pebc->dst_peb ? pebc->dst_peb->peb_id : U64_MAX,
+		  blk_state);
+
+	if (pebi->peb_index >= seg_blkbmap->pebs_count) {
+		SSDFS_ERR("peb_index %u >= pebs_count %u\n",
+			  pebi->peb_index, seg_blkbmap->pebs_count);
+		return;
+	}
+
+	peb_blkbmap = &seg_blkbmap->peb[pebi->peb_index];
+
+	SSDFS_ERR("PEB block bitmap: state %#x, buffers_state %#x, "
+		  "blks_capacity %d, free_blks %d, "
+		  "valid_blks %d, invalid_blks %d\n",
+		  atomic_read(&peb_blkbmap->state),
+		  atomic_read(&peb_blkbmap->buffers_state),
+		  atomic_read(&peb_blkbmap->peb_blks_capacity),
+		  atomic_read(&peb_blkbmap->peb_free_blks),
+		  atomic_read(&peb_blkbmap->peb_valid_blks),
+		  atomic_read(&peb_blkbmap->peb_invalid_blks));
+
+	down_read(&peb_blkbmap->lock);
+	ssdfs_show_blk_bmap_state_issue(peb_blkbmap->src, "source", blk);
+	ssdfs_show_blk_bmap_state_issue(peb_blkbmap->dst, "destination", blk);
+	up_read(&peb_blkbmap->lock);
+}
+#endif /* CONFIG_SSDFS_DEBUG */
 
 /*
  * __ssdfs_process_free_translation_extent() - process free translation extent
@@ -2890,9 +2992,24 @@ int __ssdfs_process_free_translation_extent(struct ssdfs_blk2off_init *portion,
 								   cur_blk);
 		ssdfs_peb_current_log_unlock(portion->pebi);
 
+		/*
+		 * Information about free blocks is never cleared
+		 * in the modification bitmap. As a result,
+		 * every log stores the free extents of all logical
+		 * blocks that have been freed in the segment, even if
+		 * the block was never allocated in this PEB (for example,
+		 * it was freed in the previous PEB before migration).
+		 * The block bitmap is inflated only by allocation.
+		 * So, the logical block can be beyond the capacity of
+		 * this PEB's block bitmap. It means that the block has
+		 * never been allocated in this PEB and it is free.
+		 */
+		if (blk_state == -ENODATA)
+			blk_state = SSDFS_BLK_FREE;
+
 		if (blk_state < 0) {
-			SSDFS_ERR("fail to detect block %u state: "
-				  "err %d\n", cur_blk, err);
+			ssdfs_show_free_blk_state_issue(portion, cur_blk,
+							blk_state);
 			BUG();
 		}
 
@@ -3345,10 +3462,23 @@ finish_define_peb_table_state:
 /*
  * ssdfs_define_blk2off_table_object_state() - define table object state
  * @table: pointer on translation table object
+ * @seg_id: segment ID
+ * @capacity: table's capacity
  * @is_clean_init: is it clean erase block initialization?
+ *
+ * If all PEBs' tables have been initialized completely, then
+ * no fragment of the table could be added anymore. However, the logical
+ * blocks bitmap could still contain allocated logical blocks without
+ * any offset descriptor. It is possible if a log was committed when
+ * logical blocks had been allocated already for a request that was
+ * never written (I/O failure, crash). Nothing could initialize such
+ * blocks. So, the table is initialized completely in such case and
+ * such logical blocks remain allocated without any physical offset
+ * (reading them fails with -ENODATA).
  */
 static inline
 int ssdfs_define_blk2off_table_object_state(struct ssdfs_blk2off_table *table,
+					    u64 seg_id,
 					    u16 capacity,
 					    bool is_clean_init)
 {
@@ -3446,23 +3576,32 @@ int ssdfs_define_blk2off_table_object_state(struct ssdfs_blk2off_table *table,
 
 	case SSDFS_BLK2OFF_TABLE_COMPLETE_INIT:
 	case SSDFS_BLK2OFF_TABLE_DIRTY:
-		if (!is_bitmap_initialized) {
+		/*
+		 * All PEBs' tables have been initialized completely.
+		 * Nothing could initialize the rest of allocated
+		 * logical blocks.
+		 */
+		state = atomic_cmpxchg(&table->state,
+				SSDFS_BLK2OFF_OBJECT_PARTIAL_INIT,
+				SSDFS_BLK2OFF_OBJECT_COMPLETE_INIT);
+		if (state == SSDFS_BLK2OFF_OBJECT_CREATED) {
 			state = atomic_cmpxchg(&table->state,
-					SSDFS_BLK2OFF_OBJECT_CREATED,
-					SSDFS_BLK2OFF_OBJECT_PARTIAL_INIT);
-			complete_all(&table->partial_init_end);
-		} else {
-			state = atomic_cmpxchg(&table->state,
-					SSDFS_BLK2OFF_OBJECT_PARTIAL_INIT,
-					SSDFS_BLK2OFF_OBJECT_COMPLETE_INIT);
-			if (state == SSDFS_BLK2OFF_OBJECT_CREATED) {
-				state = atomic_cmpxchg(&table->state,
-					SSDFS_BLK2OFF_OBJECT_CREATED,
-					SSDFS_BLK2OFF_OBJECT_COMPLETE_INIT);
-			}
-			complete_all(&table->partial_init_end);
-			complete_all(&table->full_init_end);
+				SSDFS_BLK2OFF_OBJECT_CREATED,
+				SSDFS_BLK2OFF_OBJECT_COMPLETE_INIT);
 		}
+
+		if (!is_bitmap_initialized &&
+		    state < SSDFS_BLK2OFF_OBJECT_COMPLETE_INIT) {
+			SSDFS_ERR("seg %llu: %u allocated logical blocks have "
+				  "no offset descriptors (lost): first %lu, "
+				  "last_allocated_blk %u\n",
+				  seg_id, allocated_blks - init_bits,
+				  find_first_zero_bit(bmap, allocated_blks),
+				  last_allocated_blk);
+		}
+
+		complete_all(&table->partial_init_end);
+		complete_all(&table->full_init_end);
 
 		if (state < SSDFS_BLK2OFF_OBJECT_CREATED ||
 		    state > SSDFS_BLK2OFF_OBJECT_COMPLETE_INIT) {
@@ -3845,8 +3984,10 @@ try_next_extent:
 	if (portion.initialized_blks == 0)
 		is_clean_init = true;
 
-	err = ssdfs_define_blk2off_table_object_state(table, portion.capacity,
-							is_clean_init);
+	err = ssdfs_define_blk2off_table_object_state(table,
+					pebi->pebc->parent_si->seg_id,
+					portion.capacity,
+					is_clean_init);
 	if (err) {
 		SSDFS_ERR("fail to define table object state: "
 			  "err %d\n",
@@ -3881,6 +4022,7 @@ unlock_translation_table:
 /*
  * ssdfs_blk2off_table_partial_clean_init() - initialize PEB's table fragment
  * @table: pointer on translation table object
+ * @seg_id: segment ID
  * @peb_index: PEB's index
  *
  * This method tries to initialize PEB's table clean fragment.
@@ -3893,7 +4035,7 @@ unlock_translation_table:
  * %-ERANGE     - internal error.
  */
 int ssdfs_blk2off_table_partial_clean_init(struct ssdfs_blk2off_table *table,
-					   u16 peb_index)
+					   u64 seg_id, u16 peb_index)
 {
 	int state;
 	bool is_clean_init = true;
@@ -3934,7 +4076,7 @@ int ssdfs_blk2off_table_partial_clean_init(struct ssdfs_blk2off_table *table,
 		goto unlock_translation_table;
 	}
 
-	err = ssdfs_define_blk2off_table_object_state(table,
+	err = ssdfs_define_blk2off_table_object_state(table, seg_id,
 						      table->lblk2off_capacity,
 						      is_clean_init);
 	if (err) {
@@ -10742,6 +10884,173 @@ finish_allocation:
 #ifdef CONFIG_SSDFS_DEBUG
 	ssdfs_debug_blk2off_table_object(table);
 #endif /* CONFIG_SSDFS_DEBUG */
+
+	return err;
+}
+
+/*
+ * ssdfs_blk2off_find_last_used_blk() - find last used logical block
+ * @table: pointer on table object
+ * @upper_bound: search below this logical block
+ *
+ * This method finds the last logical block below @upper_bound that is
+ * allocated, modified or initialized. The caller must hold
+ * table->translation_lock.
+ *
+ * RETURN: logical block number or U16_MAX if nothing has been found.
+ */
+static
+u16 ssdfs_blk2off_find_last_used_blk(struct ssdfs_blk2off_table *table,
+				     u16 upper_bound)
+{
+	static const int indexes[] = {
+		SSDFS_LBMAP_INIT_INDEX,
+		SSDFS_LBMAP_STATE_INDEX,
+		SSDFS_LBMAP_MODIFICATION_INDEX,
+	};
+	unsigned long size;
+	unsigned long found;
+	u16 last_blk = U16_MAX;
+	int i;
+
+	size = min_t(unsigned long, upper_bound, table->lbmap.bits_count);
+	if (size == 0)
+		return U16_MAX;
+
+	for (i = 0; i < ARRAY_SIZE(indexes); i++) {
+		unsigned long *bmap = table->lbmap.array[indexes[i]];
+
+		if (!bmap)
+			continue;
+
+		found = find_last_bit(bmap, size);
+		if (found >= size)
+			continue;
+
+		if (last_blk >= U16_MAX || found > last_blk)
+			last_blk = (u16)found;
+	}
+
+	return last_blk;
+}
+
+/*
+ * ssdfs_blk2off_table_cancel_extent_allocation() - cancel extent allocation
+ * @table: pointer on table object
+ * @extent: extent allocated by ssdfs_blk2off_table_allocate_extent()
+ *
+ * This method reverts the allocation of logical extent that has never
+ * been used: no ID or offset descriptor has been assigned to the logical
+ * blocks and nothing has been stored for these blocks.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-EBUSY      - logical block has been modified already.
+ * %-ENOENT     - logical block isn't allocated.
+ */
+int ssdfs_blk2off_table_cancel_extent_allocation(struct ssdfs_blk2off_table *table,
+					struct ssdfs_blk2off_range *extent)
+{
+	unsigned long *state_bmap;
+	unsigned long *mod_bmap;
+	u32 end_lblk;
+	u32 i;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!table || !extent);
+
+	SSDFS_DBG("table %p, extent (start %u, len %u)\n",
+		  table, extent->start_lblk, extent->len);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (extent->start_lblk >= U16_MAX || extent->len == 0 ||
+	    extent->len >= U16_MAX) {
+		SSDFS_ERR("invalid extent (start %u, len %u)\n",
+			  extent->start_lblk, extent->len);
+		return -EINVAL;
+	}
+
+	end_lblk = (u32)extent->start_lblk + extent->len;
+
+	down_write(&table->translation_lock);
+
+	if (end_lblk > table->lblk2off_capacity ||
+	    end_lblk > table->lbmap.bits_count) {
+		err = -EINVAL;
+		SSDFS_ERR("invalid extent (start %u, len %u): "
+			  "lblk2off_capacity %u, bits_count %u\n",
+			  extent->start_lblk, extent->len,
+			  table->lblk2off_capacity,
+			  table->lbmap.bits_count);
+		goto finish_cancel;
+	}
+
+	if (extent->len > table->used_logical_blks) {
+		err = -EINVAL;
+		SSDFS_ERR("extent len %u > used_logical_blks %u\n",
+			  extent->len, table->used_logical_blks);
+		goto finish_cancel;
+	}
+
+	state_bmap = table->lbmap.array[SSDFS_LBMAP_STATE_INDEX];
+	mod_bmap = table->lbmap.array[SSDFS_LBMAP_MODIFICATION_INDEX];
+
+	/* check everything before any change */
+	for (i = extent->start_lblk; i < end_lblk; i++) {
+		if (!test_bit(i, state_bmap)) {
+			err = -ENOENT;
+			SSDFS_ERR("logical block %u isn't allocated: "
+				  "extent (start %u, len %u)\n",
+				  i, extent->start_lblk, extent->len);
+			goto finish_cancel;
+		}
+
+		if (test_bit(i, mod_bmap)) {
+			err = -EBUSY;
+			SSDFS_ERR("logical block %u has been modified: "
+				  "extent (start %u, len %u)\n",
+				  i, extent->start_lblk, extent->len);
+			goto finish_cancel;
+		}
+	}
+
+	bitmap_clear(state_bmap, extent->start_lblk, extent->len);
+
+	table->used_logical_blks -= extent->len;
+	table->free_logical_blks += extent->len;
+
+	/*
+	 * The last_allocated_blk defines the range of logical blocks
+	 * that needs to have offset descriptors on the volume.
+	 * Decrease it if the canceled extent is the last one.
+	 * Otherwise, the canceled blocks will be considered
+	 * as lost blocks during the next mount.
+	 */
+	if (table->last_allocated_blk < U16_MAX &&
+	    table->last_allocated_blk == (end_lblk - 1)) {
+		table->last_allocated_blk =
+			ssdfs_blk2off_find_last_used_blk(table,
+							 extent->start_lblk);
+	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("extent (start %u, len %u) has been canceled: "
+		  "used_logical_blks %u, free_logical_blks %u, "
+		  "last_allocated_blk %u\n",
+		  extent->start_lblk, extent->len,
+		  table->used_logical_blks,
+		  table->free_logical_blks,
+		  table->last_allocated_blk);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+finish_cancel:
+	up_write(&table->translation_lock);
+
+	wake_up_all(&table->wait_queue);
 
 	return err;
 }

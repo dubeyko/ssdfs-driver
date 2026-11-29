@@ -105,6 +105,7 @@ enum {
  * @refs_count: counter of references on segment object
  * @object_queue: wait queue for segment creation/destruction
  * @list: link in the global list of all created segment objects
+ * @sync_list: link in the global list of user data segments for sync_fs
  * @create_rq: new page requests queue
  * @pending_lock: lock of pending pages' counter
  * @pending_new_user_data_pages: counter of pending new user data pages
@@ -148,6 +149,9 @@ struct ssdfs_segment_info {
 
 	/* Link in global list of all created segment objects */
 	struct list_head list;
+
+	/* Link in global list of user data segments for sync_fs */
+	struct list_head sync_list;
 
 	/*
 	 * New pages processing:
@@ -660,7 +664,6 @@ void ssdfs_account_user_data_flush_request(struct ssdfs_segment_info *si,
 			break;
 		}
 
-		spin_lock(&si->fsi->volume_state_lock);
 		if (req->private.flags & SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED) {
 			err = -EEXIST;
 			goto finish_account;
@@ -671,8 +674,8 @@ void ssdfs_account_user_data_flush_request(struct ssdfs_segment_info *si,
 		 * by ssdfs_forget_user_data_flush_request().
 		 */
 		req->private.flags |= SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED;
-		si->fsi->flushing_user_data_requests++;
-		flush_requests = si->fsi->flushing_user_data_requests;
+		flush_requests =
+		    atomic64_inc_return(&si->fsi->flushing_user_data_requests);
 #ifdef CONFIG_SSDFS_DEBUG
 		spin_lock(&si->fsi->requests_lock);
 		list_add_tail(&req->user_data_requests_list,
@@ -680,8 +683,6 @@ void ssdfs_account_user_data_flush_request(struct ssdfs_segment_info *si,
 		spin_unlock(&si->fsi->requests_lock);
 #endif /* CONFIG_SSDFS_DEBUG */
 finish_account:
-		spin_unlock(&si->fsi->volume_state_lock);
-
 		if (unlikely(err)) {
 			SSDFS_WARN("request has been accounted already: "
 				   "seg_id %llu, class %#x, cmd %#x\n",
@@ -702,70 +703,65 @@ finish_account:
 	}
 }
 
-/*
- * ssdfs_forget_user_data_flush_request() - forget user data flush request
- * @fsi: pointer on shared file system object
- * @req: request
- *
- * This method excludes the request from the count of user data
- * flush requests in flight (and from the debug list of such requests).
- * Only the request that has been accounted by
- * ssdfs_account_user_data_flush_request() is excluded. As a result,
- * the method can be called for any request and it can be called
- * several times for the same request. It has to be called before
- * the request is completed or freed.
- */
 static inline
-void ssdfs_forget_user_data_flush_request(struct ssdfs_fs_info *fsi,
+void ssdfs_forget_user_data_flush_request(struct ssdfs_segment_info *si,
 					  struct ssdfs_segment_request *req)
 {
 	u64 flush_requests = 0;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(!fsi);
+	BUG_ON(!si);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	if (!req)
-		return;
+	if (si->seg_type == SSDFS_USER_DATA_SEG_TYPE) {
+		s64 res;
 
-	spin_lock(&fsi->volume_state_lock);
-	if (!(req->private.flags & SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED)) {
-		spin_unlock(&fsi->volume_state_lock);
-		return;
+		if (req) {
+			if (!(req->private.flags &
+			      SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED)) {
+				/* request hasn't been accounted */
+				return;
+			}
+
+			req->private.flags &=
+				~SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED;
+
+#ifdef CONFIG_SSDFS_DEBUG
+			spin_lock(&si->fsi->requests_lock);
+			list_del_init(&req->user_data_requests_list);
+			spin_unlock(&si->fsi->requests_lock);
+#endif /* CONFIG_SSDFS_DEBUG */
+		}
+
+		res = atomic64_dec_if_positive(
+				&si->fsi->flushing_user_data_requests);
+		if (res < 0)
+			err = -ERANGE;
+		else
+			flush_requests = res;
+
+		if (unlikely(err))
+			SSDFS_WARN("fail to decrement\n");
+
+#ifdef CONFIG_SSDFS_DEBUG
+		if (req == NULL) {
+			SSDFS_DBG("seg_id %llu, flush_requests %llu\n",
+				  si->seg_id, flush_requests);
+		} else {
+			SSDFS_DBG("seg_id %llu, flush_requests %llu, "
+				  "req->private.class %#x, "
+				  "req->private.cmd %#x\n",
+				  si->seg_id, flush_requests,
+				  req->private.class,
+				  req->private.cmd);
+			BUG_ON(!is_request_command_valid(req->private.class,
+							 req->private.cmd));
+		}
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		wake_up_all(&si->fsi->finish_user_data_flush_wq);
 	}
-
-	req->private.flags &= ~SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED;
-
-#ifdef CONFIG_SSDFS_DEBUG
-	spin_lock(&fsi->requests_lock);
-	list_del(&req->user_data_requests_list);
-	spin_unlock(&fsi->requests_lock);
-#endif /* CONFIG_SSDFS_DEBUG */
-
-	flush_requests = fsi->flushing_user_data_requests;
-	if (flush_requests > 0) {
-		fsi->flushing_user_data_requests--;
-		flush_requests = fsi->flushing_user_data_requests;
-	} else
-		err = -ERANGE;
-	spin_unlock(&fsi->volume_state_lock);
-
-	if (unlikely(err))
-		SSDFS_WARN("fail to decrement\n");
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("seg_id %llu, flush_requests %llu, "
-		  "req->private.class %#x, "
-		  "req->private.cmd %#x\n",
-		  req->place.start.seg_id, flush_requests,
-		  req->private.class,
-		  req->private.cmd);
-	BUG_ON(!is_request_command_valid(req->private.class,
-					 req->private.cmd));
-#endif /* CONFIG_SSDFS_DEBUG */
-
-	wake_up_all(&fsi->finish_user_data_flush_wq);
 }
 
 /*
@@ -777,15 +773,8 @@ void ssdfs_forget_user_data_flush_request(struct ssdfs_fs_info *fsi,
 static inline
 bool ssdfs_flush_capacity_available(struct ssdfs_fs_info *fsi)
 {
-	u64 flush_requests;
-	u64 max_reqs;
-
-	spin_lock(&fsi->volume_state_lock);
-	flush_requests = fsi->flushing_user_data_requests;
-	max_reqs = fsi->max_user_data_flush_reqs;
-	spin_unlock(&fsi->volume_state_lock);
-
-	return flush_requests < max_reqs;
+	return atomic64_read(&fsi->flushing_user_data_requests) <
+				fsi->max_user_data_flush_reqs;
 }
 
 /*
@@ -1486,6 +1475,36 @@ int ssdfs_segment_migrate_pre_alloc_page_async(struct ssdfs_segment_info *si,
 					    struct ssdfs_segment_request *req);
 int ssdfs_segment_migrate_fragment_async(struct ssdfs_segment_info *si,
 					 struct ssdfs_segment_request *req);
+
+int ssdfs_segment_process_syncfs_sync(struct ssdfs_segment_info *si,
+					u16 peb_index,
+					struct ssdfs_segment_request *req);
+int ssdfs_segment_process_syncfs_async(struct ssdfs_segment_info *si,
+					int req_type, u16 peb_index,
+					struct ssdfs_segment_request *req);
+int ssdfs_segment_process_fsync_sync(struct ssdfs_segment_info *si,
+					u16 peb_index,
+					struct ssdfs_segment_request *req);
+int ssdfs_segment_process_fsync_async(struct ssdfs_segment_info *si,
+					int req_type, u16 peb_index,
+					struct ssdfs_segment_request *req);
+
+void ssdfs_syncfs_segs_list_init(struct ssdfs_user_data_segs_list *ptr);
+bool is_ssdfs_syncfs_segs_list_empty(struct ssdfs_fs_info *fsi);
+size_t ssdfs_syncfs_segs_list_count(struct ssdfs_fs_info *fsi);
+void ssdfs_syncfs_segs_list_add(struct ssdfs_segment_info *si);
+void ssdfs_syncfs_segs_list_remove(struct ssdfs_segment_info *si);
+struct ssdfs_segment_info *
+ssdfs_syncfs_segs_list_extract_first(struct ssdfs_fs_info *fsi);
+
+void ssdfs_inode_fsync_segs_init(struct ssdfs_inode_info *ii);
+bool is_ssdfs_inode_fsync_segs_empty(struct ssdfs_inode_info *ii);
+int ssdfs_inode_fsync_segs_add(struct ssdfs_inode_info *ii, u64 seg_id);
+int ssdfs_inode_fsync_segs_extract_next(struct ssdfs_inode_info *ii,
+					unsigned long *index,
+					u64 *seg_id);
+void ssdfs_inode_fsync_segs_destroy(struct ssdfs_inode_info *ii);
+bool is_ssdfs_peb_container_need_sync(struct ssdfs_peb_container *pebc);
 
 /*
  * Internal segment object's API

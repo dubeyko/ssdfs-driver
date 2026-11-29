@@ -16,6 +16,7 @@
 #define _SSDFS_INODE_INFO_H
 
 #include <linux/fscrypt.h>
+#include <linux/xarray.h>
 #ifdef CONFIG_SSDFS_QUOTA
 #include <linux/quota.h>
 #endif /* CONFIG_SSDFS_QUOTA */
@@ -90,6 +91,7 @@ static inline __u32 ssdfs_mask_flags(umode_t mode, __u32 flags)
  * @inline_file: inline file buffer
  * @i_crypt_info: fscrypt per-inode encryption state (NULL if not encrypted)
  * @fdp_write_stream: user-supplied FDP placement stream (0 = auto).
+ * @fsync_segs: set of segment IDs with user data for fsync (index = seg_id)
  * @raw_inode: raw inode
  */
 struct ssdfs_inode_info {
@@ -113,6 +115,8 @@ struct ssdfs_inode_info {
 	struct dquot __rcu *i_dquot[MAXQUOTAS];
 #endif /* CONFIG_SSDFS_QUOTA */
 	u8 fdp_write_stream;
+
+	struct xarray fsync_segs;
 
 	struct ssdfs_inode raw_inode;
 };

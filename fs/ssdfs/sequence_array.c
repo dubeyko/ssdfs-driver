@@ -440,6 +440,7 @@ int ssdfs_sequence_array_search(struct ssdfs_sequence_array *array,
 				void *search_condition)
 {
 	struct radix_tree_iter iter;
+	unsigned long index;
 	void __rcu **slot;
 	void *item_ptr;
 	int err = 0;
@@ -460,43 +461,52 @@ int ssdfs_sequence_array_search(struct ssdfs_sequence_array *array,
 				   (u64)iter.index);
 			continue;
 		}
+
+		/*
+		 * The lock and RCU read lock are released below.
+		 * The current radix tree node can be freed meanwhile
+		 * (for example, if the item is deleted). So, restart
+		 * lookup from the next index instead of using the node.
+		 */
+		index = iter.index;
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&array->lock);
 
 		rcu_read_unlock();
 
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("id %llu, item_ptr %p\n",
-			  (u64)iter.index, item_ptr);
+			  (u64)index, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-		err = search_action(item_ptr, iter.index, search_condition);
+		err = search_action(item_ptr, index, search_condition);
 		if (err == -EFAULT) {
 			err = ssdfs_sequence_array_delete_item(array,
-								iter.index,
+								index,
 								free_item);
 			if (unlikely(err)) {
 				SSDFS_ERR("fail to free item: "
 					  "id %llu, err %d\n",
-					  (u64)iter.index,
+					  (u64)index,
 					  err);
 				goto finish_search;
 			}
 		} else if (err == -EEXIST) {
 #ifdef CONFIG_SSDFS_DEBUG
 			SSDFS_DBG("found: id %llu, item_ptr %p\n",
-				  (u64)iter.index, item_ptr);
+				  (u64)index, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 			goto finish_search;
 		} else if (err == -ENODATA) {
 #ifdef CONFIG_SSDFS_DEBUG
 			SSDFS_DBG("stop search: id %llu, item_ptr %p\n",
-				  (u64)iter.index, item_ptr);
+				  (u64)index, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 			goto finish_search;
 		} else if (unlikely(err)) {
 			SSDFS_ERR("fail to apply action: "
 				  "id %llu, err %d\n",
-				  (u64)iter.index,  err);
+				  (u64)index,  err);
 			goto finish_search;
 		}
 
@@ -549,6 +559,7 @@ int ssdfs_sequence_array_pre_delete_all(struct ssdfs_sequence_array *array,
 					u64 peb_id)
 {
 	struct radix_tree_iter iter;
+	unsigned long index;
 	void __rcu **slot;
 	void *item_ptr;
 	int err = 0;
@@ -570,13 +581,22 @@ int ssdfs_sequence_array_pre_delete_all(struct ssdfs_sequence_array *array,
 				   (u64)iter.index);
 			continue;
 		}
+
+		/*
+		 * The lock and RCU read lock are released below.
+		 * The current radix tree node can be freed meanwhile
+		 * (for example, if the item is deleted). So, restart
+		 * lookup from the next index instead of using the node.
+		 */
+		index = iter.index;
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&array->lock);
 
 		rcu_read_unlock();
 
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("id %llu, item_ptr %p\n",
-			  (u64)iter.index, item_ptr);
+			  (u64)index, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 
 		err = pre_delete(item_ptr, peb_id);
@@ -584,13 +604,13 @@ int ssdfs_sequence_array_pre_delete_all(struct ssdfs_sequence_array *array,
 			err = 0;
 #ifdef CONFIG_SSDFS_DEBUG
 			SSDFS_DBG("stop pre_delete: id %llu, item_ptr %p\n",
-				  (u64)iter.index, item_ptr);
+				  (u64)index, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 			goto finish_pre_delete;
 		} else if (unlikely(err)) {
 			SSDFS_ERR("fail to apply action: "
 				  "id %llu, err %d\n",
-				  (u64)iter.index,  err);
+				  (u64)index,  err);
 			goto finish_pre_delete;
 		}
 
@@ -629,6 +649,7 @@ int ssdfs_sequence_array_apply_for_all(struct ssdfs_sequence_array *array,
 					ssdfs_apply_action apply_action)
 {
 	struct radix_tree_iter iter;
+	unsigned long index;
 	void __rcu **slot;
 	void *item_ptr;
 	int err = 0;
@@ -649,20 +670,29 @@ int ssdfs_sequence_array_apply_for_all(struct ssdfs_sequence_array *array,
 				   (u64)iter.index);
 			continue;
 		}
+
+		/*
+		 * The lock and RCU read lock are released below.
+		 * The current radix tree node can be freed meanwhile
+		 * (for example, if the item is deleted). So, restart
+		 * lookup from the next index instead of using the node.
+		 */
+		index = iter.index;
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&array->lock);
 
 		rcu_read_unlock();
 
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("id %llu, item_ptr %p\n",
-			  (u64)iter.index, item_ptr);
+			  (u64)index, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 
 		err = apply_action(item_ptr);
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to apply action: "
 				  "id %llu, err %d\n",
-				  (u64)iter.index,  err);
+				  (u64)index,  err);
 			goto finish_apply_to_all;
 		}
 
@@ -834,6 +864,7 @@ ssdfs_sequence_array_change_all_tagged_states(struct ssdfs_sequence_array *ptr,
 					   unsigned long *found_items)
 {
 	struct radix_tree_iter iter;
+	unsigned long index;
 	void __rcu **slot;
 	void *item_ptr;
 	int tag = SSDFS_SEQUENCE_ITEM_DIRTY_TAG;
@@ -867,6 +898,15 @@ ssdfs_sequence_array_change_all_tagged_states(struct ssdfs_sequence_array *ptr,
 			radix_tree_tag_clear(&ptr->map, iter.index, tag);
 			continue;
 		}
+
+		/*
+		 * The lock and RCU read lock are released below.
+		 * The current radix tree node can be freed meanwhile
+		 * (for example, if the item is deleted). So, restart
+		 * lookup from the next index instead of using the node.
+		 */
+		index = iter.index;
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&ptr->lock);
 
 		rcu_read_unlock();
@@ -874,7 +914,7 @@ ssdfs_sequence_array_change_all_tagged_states(struct ssdfs_sequence_array *ptr,
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("index %llu, next_index %llu, "
 			  "tags %#lx, item_ptr %p\n",
-			  (u64)iter.index, (u64)iter.next_index,
+			  (u64)index, (u64)iter.next_index,
 			  iter.tags, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 
@@ -883,13 +923,13 @@ ssdfs_sequence_array_change_all_tagged_states(struct ssdfs_sequence_array *ptr,
 			SSDFS_DBG("unable to change state: "
 				  "id %llu, old_state %#x, "
 				  "new_state %#x\n",
-				  (u64)iter.index, old_state,
+				  (u64)index, old_state,
 				  new_state);
 		} else if (unlikely(err)) {
 			SSDFS_ERR("fail to change state: "
 				  "id %llu, old_state %#x, "
 				  "new_state %#x, err %d\n",
-				  (u64)iter.index, old_state,
+				  (u64)index, old_state,
 				  new_state, err);
 			goto finish_change_all_states;
 		} else
@@ -905,9 +945,9 @@ ssdfs_sequence_array_change_all_tagged_states(struct ssdfs_sequence_array *ptr,
 		}
 
 		if (new_tag >= SSDFS_SEQUENCE_MAX_TAGS)
-			radix_tree_tag_clear(&ptr->map, iter.index, tag);
+			radix_tree_tag_clear(&ptr->map, index, tag);
 		else
-			radix_tree_tag_set(&ptr->map, iter.index, tag);
+			radix_tree_tag_set(&ptr->map, index, tag);
 	}
 	spin_unlock(&ptr->lock);
 
@@ -954,6 +994,7 @@ int __ssdfs_sequence_array_change_all_states(struct ssdfs_sequence_array *ptr,
 					   unsigned long *found_items)
 {
 	struct radix_tree_iter iter;
+	unsigned long index;
 	void __rcu **slot;
 	void *item_ptr;
 	int tag = SSDFS_SEQUENCE_ITEM_DIRTY_TAG;
@@ -987,6 +1028,15 @@ int __ssdfs_sequence_array_change_all_states(struct ssdfs_sequence_array *ptr,
 			radix_tree_tag_clear(&ptr->map, iter.index, tag);
 			continue;
 		}
+
+		/*
+		 * The lock and RCU read lock are released below.
+		 * The current radix tree node can be freed meanwhile
+		 * (for example, if the item is deleted). So, restart
+		 * lookup from the next index instead of using the node.
+		 */
+		index = iter.index;
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&ptr->lock);
 
 		rcu_read_unlock();
@@ -994,7 +1044,7 @@ int __ssdfs_sequence_array_change_all_states(struct ssdfs_sequence_array *ptr,
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("index %llu, next_index %llu, "
 			  "tags %#lx, item_ptr %p\n",
-			  (u64)iter.index, (u64)iter.next_index,
+			  (u64)index, (u64)iter.next_index,
 			  iter.tags, item_ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 
@@ -1003,13 +1053,13 @@ int __ssdfs_sequence_array_change_all_states(struct ssdfs_sequence_array *ptr,
 			SSDFS_DBG("unable to change state: "
 				  "id %llu, old_state %#x, "
 				  "new_state %#x\n",
-				  (u64)iter.index, old_state,
+				  (u64)index, old_state,
 				  new_state);
 		} else if (unlikely(err)) {
 			SSDFS_ERR("fail to change state: "
 				  "id %llu, old_state %#x, "
 				  "new_state %#x, err %d\n",
-				  (u64)iter.index, old_state,
+				  (u64)index, old_state,
 				  new_state, err);
 			goto finish_change_all_states;
 		} else
@@ -1025,9 +1075,9 @@ int __ssdfs_sequence_array_change_all_states(struct ssdfs_sequence_array *ptr,
 		}
 
 		if (new_tag >= SSDFS_SEQUENCE_MAX_TAGS)
-			radix_tree_tag_clear(&ptr->map, iter.index, tag);
+			radix_tree_tag_clear(&ptr->map, index, tag);
 		else
-			radix_tree_tag_set(&ptr->map, iter.index, tag);
+			radix_tree_tag_set(&ptr->map, index, tag);
 	}
 	spin_unlock(&ptr->lock);
 

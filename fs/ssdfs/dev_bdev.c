@@ -1204,28 +1204,20 @@ EXPORT_SYMBOL_IF_KUNIT(ssdfs_bdev_calc_trim_range);
 /*
  * ssdfs_bdev_stop_trusting_discard() - zero-fill every later erase
  * @sb: superblock object
- * @reason: why discard can't be used, for the message
- * @err: error code of the failed discard (0 if it didn't fail)
  *
  * A device whose discard doesn't erase is a property of the device,
- * not an error, so only log it once, when the state changes.
+ * not an error. The caller logs it once, when the state changes.
+ *
+ * RETURN:
+ * [true]  - discard has been trusted or unverified until now.
+ * [false] - discard has already been untrusted.
  */
-static void ssdfs_bdev_stop_trusting_discard(struct super_block *sb,
-					     const char *reason, int err)
+static bool ssdfs_bdev_stop_trusting_discard(struct super_block *sb)
 {
 	struct ssdfs_fs_info *fsi = SSDFS_FS_I(sb);
 
-	if (atomic_xchg(&fsi->discard_state, SSDFS_DISCARD_UNTRUSTED) !=
-						SSDFS_DISCARD_UNTRUSTED) {
-		if (err) {
-			SSDFS_INFO("device %s: %s (err %d): "
-				   "zero-fill erased PEBs\n",
-				   sb->s_id, reason, err);
-		} else {
-			SSDFS_INFO("device %s: %s: zero-fill erased PEBs\n",
-				   sb->s_id, reason);
-		}
-	}
+	return atomic_xchg(&fsi->discard_state, SSDFS_DISCARD_UNTRUSTED) !=
+						SSDFS_DISCARD_UNTRUSTED;
 }
 
 /*
@@ -1236,6 +1228,10 @@ static void ssdfs_bdev_stop_trusting_discard(struct super_block *sb,
  * ignore the rest of a discarded range. If a PEB isn't made of whole
  * granules, then a part of it can stay unerased. Checking the PEB's
  * first block doesn't catch that, so don't use discard at all then.
+ *
+ * RETURN:
+ * [true]  - discard can be used to erase PEBs.
+ * [false] - discard has been switched off: zero-fill erased PEBs.
  */
 static bool ssdfs_bdev_discard_fits_erase_size(struct super_block *sb)
 {
@@ -1250,9 +1246,14 @@ static bool ssdfs_bdev_discard_fits_erase_size(struct super_block *sb)
 	    alignment % granularity == 0)
 		return true;
 
-	SSDFS_INFO("device %s: discard granularity %u (alignment %u) "
-		   "doesn't fit erase size %u\n",
-		   sb->s_id, granularity, alignment, fsi->erasesize);
+	if (ssdfs_bdev_stop_trusting_discard(sb)) {
+		SSDFS_INFO("device %s: discard granularity %u "
+			   "(alignment %u) doesn't fit erase size %u: "
+			   "zero-fill erased PEBs\n",
+			   sb->s_id, granularity, alignment,
+			   fsi->erasesize);
+	}
+
 	return false;
 }
 
@@ -1282,8 +1283,11 @@ ssdfs_bdev_discard_is_reliable(struct super_block *sb, loff_t offset,
 		return true;
 
 	case SSDFS_BLOCK_STATE_HAS_DATA:
-		ssdfs_bdev_stop_trusting_discard(sb,
-				"discarded block doesn't read as erased", 0);
+		if (ssdfs_bdev_stop_trusting_discard(sb)) {
+			SSDFS_INFO("device %s: discarded block doesn't "
+				   "read as erased: zero-fill erased PEBs\n",
+				   sb->s_id);
+		}
 		return false;
 
 	default:
@@ -1349,11 +1353,8 @@ int ssdfs_bdev_trim(struct super_block *sb, loff_t offset, size_t len)
 
 		if (atomic_read(&fsi->discard_state) ==
 						SSDFS_DISCARD_UNVERIFIED) {
-			if (!ssdfs_bdev_discard_fits_erase_size(sb)) {
-				ssdfs_bdev_stop_trusting_discard(sb,
-					"discard can't erase whole PEBs", 0);
+			if (!ssdfs_bdev_discard_fits_erase_size(sb))
 				goto zero_fill;
-			}
 
 			prev_state = ssdfs_bdev_get_block_state(sb, offset);
 		}
@@ -1362,8 +1363,11 @@ int ssdfs_bdev_trim(struct super_block *sb, loff_t offset, size_t len)
 					   start_sector, sectors_count,
 					   GFP_NOFS);
 		if (err) {
-			ssdfs_bdev_stop_trusting_discard(sb, "discard failed",
-							 err);
+			if (ssdfs_bdev_stop_trusting_discard(sb)) {
+				SSDFS_INFO("device %s: discard failed "
+					   "(err %d): zero-fill erased PEBs\n",
+					   sb->s_id, err);
+			}
 		} else if (ssdfs_bdev_discard_is_reliable(sb, offset,
 							  prev_state))
 			return 0;

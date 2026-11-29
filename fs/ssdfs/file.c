@@ -357,6 +357,7 @@ int ssdfs_read_block_by_current_thread(struct ssdfs_fs_info *fsi,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGE,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -1743,6 +1744,50 @@ finish_check:
 }
 
 /*
+ * ssdfs_fail_sync_write_request_folios() - release folios of failed request
+ * @fsi: pointer on shared file system object
+ * @req: failed segment request
+ * @err: error code
+ *
+ * The flush thread doesn't touch the folios of a synchronous request:
+ * the writer unlocks them and ends the writeback. If the request has
+ * failed, the writer still has to do it. Otherwise, the folios stay
+ * locked and under writeback forever and any waiter of the writeback
+ * (fsync, sync_fs, umount) hangs. The error is recorded in the mapping
+ * to be reported by fsync.
+ *
+ * The request MUST be finished by the flush thread (state FINISHED or
+ * FAILED) before calling this function.
+ */
+static
+void ssdfs_fail_sync_write_request_folios(struct ssdfs_fs_info *fsi,
+					  struct ssdfs_segment_request *req,
+					  int err)
+{
+	int i, j;
+
+	for (i = 0; i < req->result.content.count; i++) {
+		struct ssdfs_content_block *blk_state;
+
+		blk_state = &req->result.content.blocks[i].new_state;
+
+		for (j = 0; j < folio_batch_count(&blk_state->batch); j++) {
+			struct folio *folio = blk_state->batch.folios[j];
+
+			if (!folio)
+				continue;
+
+			if (folio->mapping)
+				mapping_set_error(folio->mapping, err);
+
+			ssdfs_folio_unlock(folio);
+			ssdfs_folio_end_writeback(fsi, U64_MAX, 0, folio);
+			ssdfs_request_writeback_folios_dec(req);
+		}
+	}
+}
+
+/*
  * ssdfs_check_sync_write_request() - check user data write request
  * @req: segment request
  *
@@ -1809,6 +1854,7 @@ request_failed:
 
 		SSDFS_ERR("write request is failed: "
 			  "err %d\n", err);
+		ssdfs_fail_sync_write_request_folios(fsi, req, err);
 		return err;
 
 	default:
@@ -1821,7 +1867,8 @@ request_failed:
 		err = req->result.err;
 		SSDFS_ERR("write request failed: err %d\n",
 			  req->result.err);
-		return req->result.err;
+		ssdfs_fail_sync_write_request_folios(fsi, req, err);
+		return err;
 	}
 
 	for (i = 0; i < req->result.content.count; i++) {
@@ -2039,68 +2086,6 @@ int ssdfs_wait_write_pool_requests_end(struct ssdfs_fs_info *fsi,
 		return -ERANGE;
 
 	return 0;
-}
-
-static
-void ssdfs_clean_failed_request_pool(struct ssdfs_segment_request_pool *pool)
-{
-	struct ssdfs_segment_request *req;
-	int i;
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("pool %p\n", pool);
-#endif /* CONFIG_SSDFS_DEBUG */
-
-	if (!pool)
-		return;
-
-	if (pool->count == 0) {
-#ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("request pool is empty\n");
-#endif /* CONFIG_SSDFS_DEBUG */
-		return;
-	}
-
-	switch (pool->req_type) {
-	case SSDFS_REQ_SYNC:
-		for (i = 0; i < pool->count; i++) {
-			req = pool->pointers[i];
-
-			if (!req) {
-#ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("request %d is empty\n", i);
-#endif /* CONFIG_SSDFS_DEBUG */
-				continue;
-			}
-
-			ssdfs_put_request(req);
-			ssdfs_request_free(req, NULL);
-		}
-		break;
-
-	case SSDFS_REQ_ASYNC_NO_FREE:
-		for (i = 0; i < pool->count; i++) {
-			req = pool->pointers[i];
-
-			if (!req) {
-#ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("request %d is empty\n", i);
-#endif /* CONFIG_SSDFS_DEBUG */
-				continue;
-			}
-
-			ssdfs_request_free(req, NULL);
-		}
-		break;
-
-	case SSDFS_REQ_ASYNC:
-		/* do nothing */
-		break;
-
-	default:
-		SSDFS_ERR("unknown request type %#x\n",
-			  pool->req_type);
-	}
 }
 
 /*
@@ -2767,7 +2752,7 @@ int ssdfs_issue_sync_write_request(struct ssdfs_fs_info *fsi,
 		SSDFS_ERR("fail to write sync: err %d\n",
 			  err);
 
-		for (i = 0; i < batch->content.count; i++) {
+		for (i = batch->processed_blks; i < batch->content.count; i++) {
 			struct ssdfs_content_block *blk_state;
 			u32 batch_size;
 
@@ -4226,15 +4211,6 @@ continue_unlock:
 	if (ret == -EAGAIN)
 		ret = 0;
 
-	if (!ret) {
-		ret = ssdfs_wait_write_pool_requests_end(fsi, &pool);
-		if (unlikely(ret)) {
-			SSDFS_ERR("finish write request failed: "
-				  "err %d\n", ret);
-		}
-	} else
-		ssdfs_clean_failed_request_pool(&pool);
-
 	/*
 	 * If we hit the last page and there is more work to be done: wrap
 	 * back the index back to the start of the file for the next
@@ -4244,6 +4220,22 @@ continue_unlock:
 		done_index = 0;
 
 out_writepages:
+	/*
+	 * The requests of the pool are in the queues already.
+	 * Flush threads still process them, even if writeback
+	 * has failed. So, it needs to wait the end of requests
+	 * processing before freeing them. Otherwise, the flush
+	 * thread finishes the freed request.
+	 */
+	res = ssdfs_wait_write_pool_requests_end(fsi, &pool);
+	if (unlikely(res)) {
+		SSDFS_ERR("finish write request failed: "
+			  "ino %llu, err %d\n", ino, res);
+
+		if (!ret)
+			ret = res;
+	}
+
 	ssdfs_pagecache_folio_batch_release(fsi, &fvec);
 
 	if (wbc->range_cyclic || (range_whole && wbc->nr_to_write > 0))
@@ -5315,6 +5307,207 @@ static ssize_t ssdfs_direct_IO(struct kiocb *iocb, struct iov_iter *iter)
 }
 
 /*
+ * ssdfs_issue_fsync_requests() - send FSYNC requests into segment's PEBs
+ * @fsi: pointer on shared file system object
+ * @si: user data segment object
+ *
+ * This method sends FSYNC request into every PEB of the segment
+ * that has requests in create/update queues or dirty folios.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM     - fail to allocate memory.
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_issue_fsync_requests(struct ssdfs_fs_info *fsi,
+				struct ssdfs_segment_info *si)
+{
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_segment_request *req;
+	u16 i;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi || !si);
+
+	SSDFS_DBG("seg %llu, pebs_count %u\n",
+		  si->seg_id, si->pebs_count);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	for (i = 0; i < si->pebs_count; i++) {
+		pebc = SEG2PEBC(si, i);
+		if (!pebc)
+			continue;
+
+		if (!is_ssdfs_peb_container_need_sync(pebc))
+			continue;
+
+		req = ssdfs_request_alloc();
+		if (IS_ERR_OR_NULL(req)) {
+			err = (req == NULL ? -ENOMEM : PTR_ERR(req));
+			SSDFS_ERR("fail to allocate segment request: "
+				  "seg %llu, peb_index %u, err %d\n",
+				  si->seg_id, i, err);
+			return err;
+		}
+
+		ssdfs_request_init(req, fsi->pagesize);
+		ssdfs_get_request(req);
+
+		err = ssdfs_segment_process_fsync_async(si, SSDFS_REQ_ASYNC,
+							i, req);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to send fsync request: "
+				  "seg %llu, peb_index %u, err %d\n",
+				  si->seg_id, i, err);
+			ssdfs_put_request(req);
+			ssdfs_request_free(req, si);
+			return err;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * ssdfs_fsync_user_data_segment() - commit logs of one file's segment
+ * @fsi: file system info object
+ * @inode: regular file's inode
+ * @seg_id: segment ID
+ *
+ * This method finds the segment object and sends FSYNC requests
+ * into PEBs of the segment that need to commit the log.
+ * If the segment object has been destroyed already, then
+ * there is nothing to commit.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM       - fail to allocate memory.
+ * %-ERANGE       - internal error.
+ */
+static
+int ssdfs_fsync_user_data_segment(struct ssdfs_fs_info *fsi,
+				  struct inode *inode,
+				  u64 seg_id)
+{
+	struct ssdfs_segment_info *si;
+	int err;
+
+	si = ssdfs_segment_tree_find(fsi, seg_id);
+	if (IS_ERR_OR_NULL(si)) {
+		err = (si == NULL ? -ERANGE : PTR_ERR(si));
+		if (err == -ENODATA) {
+			/*
+			 * Segment object has been destroyed.
+			 * Its logs have been committed already.
+			 */
+			return 0;
+		}
+
+		SSDFS_ERR("fail to find segment: "
+			  "ino %llu, seg %llu, err %d\n",
+			  (u64)inode->i_ino, seg_id, err);
+		return err;
+	}
+
+	err = ssdfs_issue_fsync_requests(fsi, si);
+	ssdfs_segment_put_object(si);
+
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to fsync segment: "
+			  "ino %llu, seg %llu, err %d\n",
+			  (u64)inode->i_ino, seg_id, err);
+	}
+
+	return err;
+}
+
+/*
+ * ssdfs_fsync_user_data_segments() - commit logs of file's segments
+ * @inode: regular file's inode
+ *
+ * This method traverses the inode's set of user data segments
+ * that have received the file's data since the last fsync,
+ * sends FSYNC requests into PEBs that need to commit the log,
+ * and waits the end of the requests processing.
+ *
+ * The set is traversed in ascending order of segment IDs
+ * by means of the cursor. Every segment is visited once.
+ * Segments that are added behind the cursor during the traversal
+ * (or returned back because of error) will be processed
+ * by the next fsync.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM       - fail to allocate memory.
+ * %-ERANGE       - internal error.
+ * %-ERESTARTSYS  - waiting has been interrupted by fatal signal.
+ */
+static
+int ssdfs_fsync_user_data_segments(struct inode *inode)
+{
+	struct ssdfs_fs_info *fsi = SSDFS_FS_I(inode->i_sb);
+	struct ssdfs_inode_info *ii = SSDFS_I(inode);
+	unsigned long index = 0;
+	u64 seg_id;
+	int res;
+	int err = 0;
+
+	if (!S_ISREG(inode->i_mode))
+		return 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("ino %llu, has user data segments %#x\n",
+		  (u64)inode->i_ino,
+		  !is_ssdfs_inode_fsync_segs_empty(ii));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	while (!ssdfs_inode_fsync_segs_extract_next(ii, &index, &seg_id)) {
+		res = ssdfs_fsync_user_data_segment(fsi, inode, seg_id);
+		if (unlikely(res)) {
+			/* next fsync will try to sync the segment again */
+			if (ssdfs_inode_fsync_segs_add(ii, seg_id)) {
+				SSDFS_WARN("fail to return segment into the set: "
+					   "ino %llu, seg %llu\n",
+					   (u64)inode->i_ino, seg_id);
+			}
+
+			if (!err)
+				err = res;
+		}
+
+		if (index == ULONG_MAX)
+			break;
+
+		index++;
+	}
+
+	/*
+	 * Wait all fsync requests. The counter is shared
+	 * with syncfs requests, so, it includes requests of
+	 * concurrent fsync/sync_fs calls.
+	 */
+	res = ssdfs_wait_unfinished_sync_requests(fsi);
+	if (unlikely(res)) {
+		SSDFS_ERR("fail to wait fsync requests: "
+			  "ino %llu, err %d\n",
+			  (u64)inode->i_ino, res);
+
+		if (!err)
+			err = res;
+	}
+
+	return err;
+}
+
+/*
  * The ssdfs_fsync() is called by the fsync(2) system call.
  */
 int ssdfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
@@ -5344,6 +5537,21 @@ int ssdfs_fsync(struct file *file, loff_t start, loff_t end, int datasync)
 			  (unsigned long long)end,
 			  err);
 #endif /* CONFIG_SSDFS_DEBUG */
+		goto finish_fsync;
+	}
+
+	/*
+	 * Logs of user data PEBs have to be committed
+	 * before the metadata flush.
+	 */
+	err = ssdfs_fsync_user_data_segments(inode);
+	if (err) {
+		SSDFS_ERR("fail to commit user data: "
+			  "ino %llu, start %llu, end %llu, err %d\n",
+			  inode->i_ino,
+			  (unsigned long long)start,
+			  (unsigned long long)end,
+			  err);
 		goto finish_fsync;
 	}
 

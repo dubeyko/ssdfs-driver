@@ -1143,6 +1143,61 @@ int is_log_partial(struct ssdfs_peb_info *pebi)
 }
 
 /*
+ * ssdfs_peb_log_rest_blocks() - number of blocks available for current log
+ * @pebi: pointer on PEB object
+ *
+ * The current log cannot cross the boundary of the log_blocks
+ * window and the end of the PEB. This method returns the number
+ * of blocks from the current log's start block to that boundary.
+ */
+static inline
+u32 ssdfs_peb_log_rest_blocks(struct ssdfs_peb_info *pebi)
+{
+	struct ssdfs_fs_info *fsi = pebi->pebc->parent_si->fsi;
+	u32 blocks_per_peb;
+	u32 start_block = pebi->current_log.start_block;
+	u32 rest_blocks;
+
+	blocks_per_peb = min_t(u32, fsi->leb_pages_capacity,
+				    fsi->peb_pages_capacity);
+
+	if (pebi->log_blocks == 0 || start_block >= blocks_per_peb)
+		return 0;
+
+	rest_blocks = pebi->log_blocks - (start_block % pebi->log_blocks);
+	rest_blocks = min_t(u32, rest_blocks, blocks_per_peb - start_block);
+
+	return rest_blocks;
+}
+
+/*
+ * ssdfs_peb_check_log_space() - check consistency of log's space counters
+ * @pebi: pointer on PEB object
+ *
+ * free_data_blocks + reserved_blocks cannot exceed the number of
+ * blocks available for the current log.
+ */
+static inline
+void ssdfs_peb_check_log_space(struct ssdfs_peb_info *pebi)
+{
+	u32 rest_blocks = ssdfs_peb_log_rest_blocks(pebi);
+	u32 free_blocks = pebi->current_log.free_data_blocks;
+	u32 reserved_blocks = pebi->current_log.reserved_blocks;
+
+	if ((free_blocks + reserved_blocks) <= rest_blocks)
+		return;
+
+	SSDFS_ERR("inconsistent log space: "
+		  "seg %llu, peb %llu, log_blocks %u, start_block %u, "
+		  "sequence_id %d, rest_blocks %u, "
+		  "free_data_blocks %u, reserved_blocks %u\n",
+		  pebi->pebc->parent_si->seg_id, pebi->peb_id,
+		  pebi->log_blocks, pebi->current_log.start_block,
+		  atomic_read(&pebi->current_log.sequence_id),
+		  rest_blocks, free_blocks, reserved_blocks);
+}
+
+/*
  * ssdfs_peb_create_log() - create new log
  * @pebi: pointer on PEB object
  *
@@ -1383,6 +1438,8 @@ int ssdfs_peb_create_log(struct ssdfs_peb_info *pebi)
 
 	log->free_data_blocks -= log->reserved_blocks;
 	pebi->current_log.seg_flags = 0;
+
+	ssdfs_peb_check_log_space(pebi);
 
 	memset(&log->blk2off_tbl.hdr, 0xFF,
 		sizeof(struct ssdfs_blk2off_table_header));
@@ -11579,6 +11636,8 @@ int ssdfs_process_update_request(struct ssdfs_peb_info *pebi,
 	case SSDFS_COMMIT_LOG_NOW:
 	case SSDFS_START_MIGRATION_NOW:
 	case SSDFS_INVALIDATE_EXTENT:
+	case SSDFS_SYNC_FS:
+	case SSDFS_FSYNC:
 		/* simply continue logic */
 		break;
 
@@ -17144,6 +17203,7 @@ int ssdfs_peb_commit_log(struct ssdfs_peb_info *pebi,
 	u32 data_blocks;
 	u16 reserved_blocks;
 	u16 diff;
+	u32 rest_blocks;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -17198,6 +17258,8 @@ int ssdfs_peb_commit_log(struct ssdfs_peb_info *pebi,
 		  pebi->pebc->parent_si->seg_id, pebi->peb_id,
 		  pebi->current_log.start_block);
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
+
+	ssdfs_peb_check_log_space(pebi);
 
 	log_strategy = is_log_partial(pebi);
 	block_size = pebi->pebc->parent_si->fsi->pagesize;
@@ -17307,6 +17369,22 @@ int ssdfs_peb_commit_log(struct ssdfs_peb_info *pebi,
 
 		pebi->current_log.reserved_blocks -= diff;
 		pebi->current_log.free_data_blocks += diff;
+
+		/*
+		 * The released metadata blocks can be used for data
+		 * only inside of the current log. Otherwise,
+		 * free_data_blocks can reach log_blocks and the log
+		 * is treated as empty (SSDFS_START_FULL_LOG).
+		 */
+		rest_blocks = ssdfs_peb_log_rest_blocks(pebi);
+		if (rest_blocks < pebi->current_log.reserved_blocks)
+			pebi->current_log.free_data_blocks = 0;
+		else {
+			rest_blocks -= pebi->current_log.reserved_blocks;
+			pebi->current_log.free_data_blocks =
+				min_t(u32, rest_blocks,
+				      pebi->current_log.free_data_blocks);
+		}
 	}
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -17972,8 +18050,7 @@ void ssdfs_finish_pre_allocate_request(struct ssdfs_peb_container *pebc,
 		thread_state->unfinished_reqs--;
 #endif /* CONFIG_SSDFS_DEBUG */
 	} else {
-		ssdfs_forget_user_data_flush_request(pebc->parent_si->fsi,
-						     req);
+		ssdfs_forget_user_data_flush_request(pebc->parent_si, req);
 		__ssdfs_finish_request(pebc, req, wait, err);
 	}
 }
@@ -18043,8 +18120,7 @@ void ssdfs_finish_create_request(struct ssdfs_peb_container *pebc,
 		thread_state->unfinished_reqs--;
 #endif /* CONFIG_SSDFS_DEBUG */
 	} else {
-		ssdfs_forget_user_data_flush_request(pebc->parent_si->fsi,
-						     req);
+		ssdfs_forget_user_data_flush_request(pebc->parent_si, req);
 		__ssdfs_finish_request(pebc, req, wait, err);
 	}
 }
@@ -18085,9 +18161,13 @@ void ssdfs_finish_update_request(struct ssdfs_peb_container *pebc,
 						pebc->parent_si->seg_id);
 		break;
 
+	case SSDFS_SYNC_FS:
+	case SSDFS_FSYNC:
+		ssdfs_forget_sync_request(pebc->parent_si->fsi, req);
+		break;
+
 	default:
-		ssdfs_forget_user_data_flush_request(pebc->parent_si->fsi,
-						     req);
+		ssdfs_forget_user_data_flush_request(pebc->parent_si, req);
 		break;
 	};
 
@@ -18154,6 +18234,66 @@ void ssdfs_finish_flush_request(struct ssdfs_peb_container *pebc,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	WARN_ON(atomic64_dec_return(&pebc->parent_si->fsi->flush_reqs) < 0);
+}
+
+/*
+ * ssdfs_add_request_to_commit_wait_list() - add request into
+ *                                           commit waiting list
+ * @pebc: pointer on PEB container
+ * @req: processed request
+ *
+ * The request has been processed already (its content is in the current
+ * log) but it can be finished only after the log commit. The flush thread
+ * needs to process other requests before the commit (for example,
+ * migration stimulation). So, the request is kept in the commit waiting
+ * list instead of thread_state->req. The request MUST NOT be returned
+ * into the queue because it would be processed twice.
+ */
+static inline
+void ssdfs_add_request_to_commit_wait_list(struct ssdfs_peb_container *pebc,
+					   struct ssdfs_segment_request *req)
+{
+	struct ssdfs_thread_state *thread_state;
+
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+	list_add_tail(&req->list, &thread_state->commit_wait_reqs);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	thread_state->unfinished_reqs--;
+#endif /* CONFIG_SSDFS_DEBUG */
+}
+
+/*
+ * ssdfs_finish_commit_waiting_requests() - finish requests waiting commit
+ * @pebc: pointer on PEB container
+ * @wait: wait queue head
+ * @err: error code (success or failure)
+ */
+static
+void ssdfs_finish_commit_waiting_requests(struct ssdfs_peb_container *pebc,
+					  wait_queue_head_t *wait,
+					  int err)
+{
+	struct ssdfs_thread_state *thread_state;
+	struct ssdfs_segment_request *req, *tmp;
+	LIST_HEAD(reqs);
+
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+	list_splice_init(&thread_state->commit_wait_reqs, &reqs);
+
+	list_for_each_entry_safe(req, tmp, &reqs, list) {
+		list_del_init(&req->list);
+
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("seg %llu, peb_index %u, "
+			  "req->private.class %#x, req->private.cmd %#x\n",
+			  pebc->parent_si->seg_id, pebc->peb_index,
+			  req->private.class, req->private.cmd);
+		thread_state->unfinished_reqs++;
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		ssdfs_finish_flush_request(pebc, req, wait, err);
+	}
 }
 
 /*
@@ -18252,7 +18392,7 @@ int ssdfs_peb_commit_log_on_thread_stop(struct ssdfs_peb_info *pebi,
 		updated_user_data_pages =
 			fsi->updated_user_data_pages;
 		flushing_user_data_requests =
-			fsi->flushing_user_data_requests;
+			atomic64_read(&fsi->flushing_user_data_requests);
 		spin_unlock(&fsi->volume_state_lock);
 
 		SSDFS_WARN("PEB has dirty pages: "
@@ -19053,14 +19193,81 @@ enum {
 	SSDFS_FLUSH_THREAD_CHECK_MIGRATION_NEED,		/* 0x10 */
 	SSDFS_FLUSH_THREAD_START_MIGRATION_NOW,			/* 0x11 */
 	SSDFS_FLUSH_THREAD_COMMIT_LOG,				/* 0x12 */
-	SSDFS_FLUSH_THREAD_DELEGATE_CREATE_ROLE,		/* 0x13 */
-	SSDFS_FLUSH_THREAD_MUST_STOP_NOW,			/* 0x14 */
+	SSDFS_FLUSH_THREAD_PROCESS_SYNCFS,			/* 0x13 */
+	SSDFS_FLUSH_THREAD_PROCESS_FSYNC,			/* 0x14 */
+	SSDFS_FLUSH_THREAD_DELEGATE_CREATE_ROLE,		/* 0x15 */
+	SSDFS_FLUSH_THREAD_MUST_STOP_NOW,			/* 0x16 */
 };
+
+/*
+ * is_segment_create_queue_orphaned() - check that nobody processes
+ *                                      segment's create queue
+ * @si: segment object
+ */
+static inline
+bool is_segment_create_queue_orphaned(struct ssdfs_segment_info *si)
+{
+	int i;
+
+	for (i = 0; i < si->pebs_count; i++) {
+		struct ssdfs_peb_container *pebc = SEG2PEBC(si, i);
+
+		if (pebc && is_peb_joined_into_create_requests_queue(pebc))
+			return false;
+	}
+
+	return true;
+}
+
+/*
+ * ssdfs_failed_flush_thread_has_requests() - check requests for failed thread
+ * @pebc: pointer on PEB container
+ *
+ * The failed flush thread never processes requests again. But other
+ * threads can still add requests into the PEB's update queue (and
+ * into segment's create queue if nobody has taken the create role).
+ * Such requests have to be failed. Otherwise, their waiters
+ * (writeback, fsync, sync_fs, umount) will wait forever.
+ */
+static inline
+bool ssdfs_failed_flush_thread_has_requests(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_segment_info *si = pebc->parent_si;
+
+	if (!is_ssdfs_requests_queue_empty(&pebc->update_rq))
+		return true;
+
+	return !is_ssdfs_requests_queue_empty(&si->create_rq) &&
+		is_segment_create_queue_orphaned(si);
+}
+
+/*
+ * ssdfs_failed_flush_thread_reject_requests() - fail requests of failed thread
+ * @pebc: pointer on PEB container
+ */
+static inline
+void ssdfs_failed_flush_thread_reject_requests(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_segment_info *si = pebc->parent_si;
+	struct ssdfs_fs_info *fsi = si->fsi;
+
+	if (!is_ssdfs_requests_queue_empty(&pebc->update_rq)) {
+		ssdfs_requests_queue_remove_all(fsi, &pebc->update_rq,
+						-EROFS);
+	}
+
+	if (!is_ssdfs_requests_queue_empty(&si->create_rq) &&
+	    is_segment_create_queue_orphaned(si)) {
+		ssdfs_requests_queue_remove_all(fsi, &si->create_rq,
+						-EROFS);
+	}
+}
 
 #define FLUSH_THREAD_WAKE_CONDITION(pebc) \
 	(kthread_should_stop() || have_flush_requests(pebc))
-#define FLUSH_FAILED_THREAD_WAKE_CONDITION() \
-	(kthread_should_stop())
+#define FLUSH_FAILED_THREAD_WAKE_CONDITION(pebc) \
+	(kthread_should_stop() || \
+	 ssdfs_failed_flush_thread_has_requests(pebc))
 #define FLUSH_THREAD_CUR_SEG_WAKE_CONDITION(pebc) \
 	(kthread_should_stop() || have_flush_requests(pebc) || \
 	 is_unmount_in_progress(pebc->parent_si->fsi) || \
@@ -19187,6 +19394,7 @@ int ssdfs_process_error_state(struct ssdfs_peb_container *pebc,
 			       int err)
 {
 	struct ssdfs_thread_state *thread_state = NULL;
+	wait_queue_head_t *wait_queue;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	if (!pebc) {
@@ -19196,6 +19404,7 @@ int ssdfs_process_error_state(struct ssdfs_peb_container *pebc,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+	wait_queue = &pebc->parent_si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(err == 0);
@@ -19213,6 +19422,9 @@ int ssdfs_process_error_state(struct ssdfs_peb_container *pebc,
 		  pebc->parent_si->seg_id, pebc->peb_index, err);
 
 	thread_state->err = err;
+
+	/* log will be never committed: don't keep waiters forever */
+	ssdfs_finish_commit_waiting_requests(pebc, wait_queue, -EROFS);
 
 	if (have_flush_requests(pebc)) {
 		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
@@ -19962,8 +20174,10 @@ int ssdfs_process_need_create_log_state(struct ssdfs_peb_container *pebc)
 				   "req->private.cmd %#x\n",
 				   pebc->parent_si->seg_id,
 				   pebc->peb_index,
-				   thread_state->req->private.class,
-				   thread_state->req->private.cmd);
+				   thread_state->req ?
+					thread_state->req->private.class : -1,
+				   thread_state->req ?
+					thread_state->req->private.cmd : -1);
 		}
 
 		err = ssdfs_peb_container_change_state(pebc);
@@ -20544,6 +20758,7 @@ int ssdfs_execute_create_request_state(struct ssdfs_peb_container *pebc)
 
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
+		thread_state->req = NULL;
 		thread_state->state = SSDFS_FLUSH_THREAD_FREE_SPACE_ABSENT;
 		thread_state->err = err;
 		goto finish_create_request_processing;
@@ -20578,6 +20793,7 @@ int ssdfs_execute_create_request_state(struct ssdfs_peb_container *pebc)
 				  pebc->peb_index, err);
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 			thread_state->err = err;
 		} else {
@@ -20602,6 +20818,7 @@ int ssdfs_execute_create_request_state(struct ssdfs_peb_container *pebc)
 			  pebc->peb_index, err);
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
+		thread_state->req = NULL;
 		thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 		thread_state->err = err;
 		goto finish_create_request_processing;
@@ -20630,6 +20847,7 @@ int ssdfs_execute_create_request_state(struct ssdfs_peb_container *pebc)
 			ssdfs_account_commit_log_request(si);
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 
 			err = -EAGAIN;
 			thread_state->state =
@@ -20653,6 +20871,7 @@ get_next_update_request:
 				  pebc->peb_index, err);
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 			thread_state->err = err;
 			goto finish_create_request_processing;
@@ -20664,6 +20883,7 @@ get_next_update_request:
 		} else {
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 			err = -EAGAIN;
 			thread_state->state =
 				SSDFS_FLUSH_THREAD_GET_UPDATE_REQUEST;
@@ -21135,6 +21355,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 				  pebc->peb_index, err);
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 			thread_state->err = err;
 		} else {
@@ -21178,6 +21399,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 			  pebc->peb_index, err);
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
+		thread_state->req = NULL;
 		thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 		thread_state->err = err;
 		goto finish_update_request_processing;
@@ -21188,6 +21410,16 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	switch (thread_state->req->private.cmd) {
+	case SSDFS_SYNC_FS:
+		err = -EAGAIN;
+		thread_state->state = SSDFS_FLUSH_THREAD_PROCESS_SYNCFS;
+		goto finish_update_request_processing;
+
+	case SSDFS_FSYNC:
+		err = -EAGAIN;
+		thread_state->state = SSDFS_FLUSH_THREAD_PROCESS_FSYNC;
+		goto finish_update_request_processing;
+
 	case SSDFS_INVALIDATE_EXTENT:
 		/* log has to be committed */
 		err = -EAGAIN;
@@ -21211,6 +21443,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_DEBUG */
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 
 			state = atomic_read(&pebi->current_log.state);
 			if (state == SSDFS_LOG_COMMITTED) {
@@ -21338,6 +21571,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 	} else if (thread_state->has_migration_check_requested) {
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
+		thread_state->req = NULL;
 		err = -EAGAIN;
 		thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
 		goto finish_update_request_processing;
@@ -21358,6 +21592,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 
 			err = -EAGAIN;
 			thread_state->state =
@@ -21374,6 +21609,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 get_next_create_request:
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
+		thread_state->req = NULL;
 		thread_state->state = SSDFS_FLUSH_THREAD_GET_CREATE_REQUEST;
 		goto finish_update_request_processing;
 	}
@@ -22254,7 +22490,6 @@ int ssdfs_process_extent_invalidate_state(struct ssdfs_peb_container *pebc)
 	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_mapping_table *maptbl;
 	struct ssdfs_peb_info *pebi = NULL;
-	struct ssdfs_segment_request *req;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -22326,6 +22561,7 @@ int ssdfs_process_extent_invalidate_state(struct ssdfs_peb_container *pebc)
 				  pebc->peb_index, err);
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 			thread_state->err = err;
 			goto finish_method;
@@ -22340,28 +22576,15 @@ int ssdfs_process_extent_invalidate_state(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
 
-		req = ssdfs_request_alloc();
-		if (IS_ERR_OR_NULL(req)) {
-			err = (req == NULL ? -ENOMEM : PTR_ERR(req));
-			SSDFS_ERR("fail to allocate request: err %d\n",
-				  err);
-			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
-			thread_state->err = err;
-			goto finish_method;
-		}
-
-		ssdfs_request_init(req, si->fsi->pagesize);
-		ssdfs_get_request(req);
-		ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
-						    SSDFS_COMMIT_LOG_NOW,
-						    SSDFS_REQ_ASYNC,
-						    req);
-		ssdfs_request_define_segment(si->seg_id, req);
-		ssdfs_account_commit_log_request(si);
-		ssdfs_segment_create_request_cno(si);
-		atomic64_inc(&fsi->flush_reqs);
-
-		thread_state->postponed_req = req;
+		/*
+		 * The current log has no space for the invalidation.
+		 * The request has been returned into the head of
+		 * the queue. Commit the current log without any
+		 * request (COMMIT_LOG state supports it). Don't use
+		 * an additional COMMIT_LOG_NOW request: it will be
+		 * moved into the tail of the queue because of
+		 * the queued invalidation request.
+		 */
 		goto finish_method;
 	} else if (unlikely(err)) {
 		SSDFS_ERR("fail to invalidate extent: "
@@ -22433,6 +22656,7 @@ int ssdfs_process_extent_invalidate_state(struct ssdfs_peb_container *pebc)
 
 	ssdfs_peb_current_log_lock(pebi);
 	ssdfs_finish_flush_request(pebc, thread_state->req, wait_queue, err);
+	thread_state->req = NULL;
 	ssdfs_peb_current_log_unlock(pebi);
 	ssdfs_unlock_current_peb(pebc);
 
@@ -22615,6 +22839,7 @@ process_migration_failure:
 			ssdfs_peb_current_log_lock(pebi);
 			ssdfs_finish_flush_request(pebc, thread_state->req,
 						   wait_queue, err);
+			thread_state->req = NULL;
 			ssdfs_peb_current_log_unlock(pebi);
 			ssdfs_unlock_current_peb(pebc);
 			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
@@ -22659,6 +22884,7 @@ process_migration_failure:
 
 	ssdfs_peb_current_log_lock(pebi);
 	ssdfs_finish_flush_request(pebc, thread_state->req, wait_queue, err);
+	thread_state->req = NULL;
 	ssdfs_peb_current_log_unlock(pebi);
 	ssdfs_unlock_current_peb(pebc);
 
@@ -22922,17 +23148,13 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 		}
 	}
 
-	if (thread_state->postponed_req) {
-		thread_state->req = thread_state->postponed_req;
-		thread_state->postponed_req = NULL;
+	if (!list_empty(&thread_state->commit_wait_reqs)) {
+		/*
+		 * Migration has been stimulated already.
+		 * Requests in commit waiting list (and the current
+		 * request, if any) will be finished after the commit.
+		 */
 		thread_state->has_migration_check_requested = false;
-#ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("req->private.class %#x, "
-			  "req->private.cmd %#x\n",
-			  thread_state->req->private.class,
-			  thread_state->req->private.cmd);
-		thread_state->unfinished_reqs++;
-#endif /* CONFIG_SSDFS_DEBUG */
 	} else if (thread_state->req != NULL &&
 		   !is_unmount_in_progress(si->fsi)) {
 #ifdef CONFIG_SSDFS_DEBUG
@@ -22951,6 +23173,19 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_DEBUG */
 			goto make_log_commit;
 
+		case SSDFS_PEB_UPDATE_REQ:
+			switch (thread_state->req->private.cmd) {
+			case SSDFS_SYNC_FS:
+			case SSDFS_FSYNC:
+				/* ignore this case */
+				goto make_log_commit;
+
+			default:
+				/* Try to stimulate the migration */
+				break;
+			}
+			break;
+
 		default:
 			/* Try to stimulate the migration */
 			break;
@@ -22965,11 +23200,9 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 			thread_state->state =
 				SSDFS_FLUSH_THREAD_CHECK_MIGRATION_NEED;
 			thread_state->has_migration_check_requested = true;
-			thread_state->postponed_req = thread_state->req;
+			ssdfs_add_request_to_commit_wait_list(pebc,
+							thread_state->req);
 			thread_state->req = NULL;
-#ifdef CONFIG_SSDFS_DEBUG
-			thread_state->unfinished_reqs--;
-#endif /* CONFIG_SSDFS_DEBUG */
 			goto finish_method;
 		} else {
 			thread_state->has_migration_check_requested = false;
@@ -23046,8 +23279,10 @@ make_log_commit:
 				   pebc->peb_index,
 				   peb_id,
 				   pebc->peb_type,
-				   thread_state->req->private.class,
-				   thread_state->req->private.cmd);
+				   thread_state->req ?
+					thread_state->req->private.class : -1,
+				   thread_state->req ?
+					thread_state->req->private.cmd : -1);
 #ifdef CONFIG_SSDFS_DEBUG
 			BUG();
 #endif /* CONFIG_SSDFS_DEBUG */
@@ -23098,7 +23333,10 @@ make_log_commit:
 
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
+		thread_state->req = NULL;
 	}
+
+	ssdfs_finish_commit_waiting_requests(pebc, wait_queue, err);
 	ssdfs_peb_current_log_unlock(pebi);
 	ssdfs_unlock_current_peb(pebc);
 
@@ -23431,6 +23669,304 @@ finish_method:
 	FORGET_CODE_LINE(pebc);
 #endif /* CONFIG_SSDFS_DEBUG */
 	return err;
+}
+
+/*
+ * is_ssdfs_commit_only_request() - check that request carries no data
+ * @req: request
+ *
+ * COMMIT_LOG_NOW, SYNC_FS, and FSYNC requests simply ask
+ * to commit the current log. They carry no data.
+ */
+static inline
+bool is_ssdfs_commit_only_request(struct ssdfs_segment_request *req)
+{
+	if (req->private.class != SSDFS_PEB_UPDATE_REQ)
+		return false;
+
+	switch (req->private.cmd) {
+	case SSDFS_COMMIT_LOG_NOW:
+	case SSDFS_SYNC_FS:
+	case SSDFS_FSYNC:
+		return true;
+
+	default:
+		/* continue logic */
+		break;
+	}
+
+	return false;
+}
+
+/*
+ * __ssdfs_process_syncfs_state() - process SYNC_FS/FSYNC state
+ * @pebc: pointer on PEB container
+ *
+ * This function tries to process SYNC_FS/FSYNC state.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-ERANGE     - internal error.
+ */
+static
+int __ssdfs_process_syncfs_state(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_thread_state *thread_state = NULL;
+	struct ssdfs_segment_info *si = NULL;
+	struct ssdfs_segment_request *req = NULL;
+	struct ssdfs_peb_info *pebi = NULL;
+	wait_queue_head_t *wait_queue = NULL;
+	bool need_process_requests = false;
+	bool has_older_update_request = false;
+	bool has_dirty_folios;
+	bool is_blk_bmap_dirty;
+	int log_state;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	if (!pebc) {
+		SSDFS_ERR("pointer on PEB container is NULL\n");
+		return -ERANGE;
+	}
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	si = pebc->parent_si;
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+	wait_queue = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("[FLUSH THREAD STATE] PROCESS SYNCFS REQUEST: "
+		  "seg_id %llu, peb_index %u\n",
+		  pebc->parent_si->seg_id,
+		  pebc->peb_index);
+
+	REMEMBER_CODE_LINE(pebc);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (!is_ssdfs_segment_ready_for_requests(si)) {
+		err = ssdfs_wait_segment_init_end(si);
+		if (unlikely(err)) {
+			SSDFS_ERR("segment initialization failed: "
+				  "seg %llu, err %d\n",
+				  si->seg_id, err);
+			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+			thread_state->err = err;
+			goto finish_method;
+		}
+	}
+
+	if (!thread_state->req) {
+		SSDFS_ERR("request is absent\n");
+		err = -ERANGE;
+		thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+		thread_state->err = err;
+		goto finish_method;
+	}
+
+	if (thread_state->req->private.create_cno >= U64_MAX) {
+		SSDFS_ERR("invalid creation_cno\n");
+		err = -ERANGE;
+		thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+		thread_state->err = err;
+		goto finish_method;
+	}
+
+	thread_state->syncfs_cno = thread_state->req->private.create_cno;
+
+	if (is_peb_joined_into_create_requests_queue(pebc) &&
+	    !is_create_requests_queue_empty(pebc)) {
+		spin_lock(&pebc->crq_ptr_lock);
+		err = ssdfs_requests_queue_remove_first(pebc->create_rq, &req);
+		if (!err && req) {
+			if (req->private.create_cno <= thread_state->syncfs_cno)
+				need_process_requests = true;
+			ssdfs_requests_queue_add_head(pebc->create_rq, req);
+		}
+		spin_unlock(&pebc->crq_ptr_lock);
+
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to get create request: err %d\n", err);
+			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+			thread_state->err = err;
+			goto finish_method;
+		}
+	}
+
+	if (!is_ssdfs_requests_queue_empty(&pebc->update_rq)) {
+		err = ssdfs_requests_queue_remove_first(&pebc->update_rq, &req);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to get update request: err %d\n", err);
+			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+			thread_state->err = err;
+			goto finish_method;
+		}
+
+		/*
+		 * The commit-only requests (COMMIT_LOG_NOW, SYNC_FS,
+		 * FSYNC) carry no data. The commit of the log
+		 * for syncfs/fsync request satisfies them too.
+		 * Moreover, COMMIT_LOG_NOW request returns itself
+		 * into the tail of the queue if any other request
+		 * is in the queue. As a result, syncfs/fsync and
+		 * COMMIT_LOG_NOW requests could exchange the positions
+		 * infinitely: [COMMIT_LOG_NOW, SYNC_FS] ->
+		 * [SYNC_FS, COMMIT_LOG_NOW] -> [COMMIT_LOG_NOW, SYNC_FS].
+		 * So, the commit-only requests are never waited.
+		 */
+		if (req->private.create_cno <= thread_state->syncfs_cno &&
+		    !is_ssdfs_commit_only_request(req)) {
+			need_process_requests = true;
+			has_older_update_request = true;
+		}
+
+		if (has_older_update_request) {
+			ssdfs_requests_queue_add_head(&pebc->update_rq,
+						      thread_state->req);
+			thread_state->req = NULL;
+#ifdef CONFIG_SSDFS_DEBUG
+			thread_state->unfinished_reqs--;
+#endif /* CONFIG_SSDFS_DEBUG */
+		}
+
+		ssdfs_requests_queue_add_head(&pebc->update_rq, req);
+	}
+
+	if (need_process_requests) {
+		if (thread_state->req) {
+			ssdfs_requests_queue_add_head(&pebc->update_rq,
+						      thread_state->req);
+			thread_state->req = NULL;
+#ifdef CONFIG_SSDFS_DEBUG
+			thread_state->unfinished_reqs--;
+#endif /* CONFIG_SSDFS_DEBUG */
+		}
+
+		thread_state->state = SSDFS_FLUSH_THREAD_GET_CREATE_REQUEST;
+		goto finish_method;
+	}
+
+	pebi = ssdfs_get_current_peb_locked(pebc);
+	if (IS_ERR_OR_NULL(pebi)) {
+		err = pebi == NULL ? -ERANGE : PTR_ERR(pebi);
+		SSDFS_ERR("fail to get PEB object: "
+			  "seg %llu, peb_index %u, err %d\n",
+			  si->seg_id, pebc->peb_index, err);
+		thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+		thread_state->err = err;
+		goto finish_method;
+	}
+
+	ssdfs_peb_current_log_lock(pebi);
+
+	has_dirty_folios = ssdfs_peb_has_dirty_folios(pebi);
+	is_blk_bmap_dirty = is_ssdfs_segment_blk_bmap_dirty(&si->blk_bmap,
+							    pebc->peb_index);
+	log_state = atomic_read(&pebi->current_log.state);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg %llu, peb_index %u, has_dirty_folios %#x, "
+		  "is_blk_bmap_dirty %#x, log_state %#x\n",
+		  si->seg_id, pebc->peb_index, has_dirty_folios,
+		  is_blk_bmap_dirty, log_state);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (log_state == SSDFS_LOG_CREATED &&
+	    (has_dirty_folios || is_blk_bmap_dirty)) {
+		thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
+	} else {
+		/* nothing to commit */
+		ssdfs_finish_flush_request(pebc, thread_state->req,
+					   wait_queue, 0);
+		thread_state->req = NULL;
+
+		if (log_state == SSDFS_LOG_COMMITTED) {
+			thread_state->state =
+				SSDFS_FLUSH_THREAD_NEED_CREATE_LOG;
+		} else {
+			thread_state->state =
+				SSDFS_FLUSH_THREAD_GET_CREATE_REQUEST;
+		}
+	}
+
+	ssdfs_peb_current_log_unlock(pebi);
+	ssdfs_unlock_current_peb(pebc);
+
+finish_method:
+#ifdef CONFIG_SSDFS_DEBUG
+	FORGET_CODE_LINE(pebc);
+#endif /* CONFIG_SSDFS_DEBUG */
+	return err;
+}
+
+/*
+ * ssdfs_process_syncfs_state() - process SYNC_FS state
+ * @pebc: pointer on PEB container
+ *
+ * This function tries to process SYNC_FS state.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-ERANGE     - internal error.
+ */
+static inline
+int ssdfs_process_syncfs_state(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_thread_state *thread_state = NULL;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	if (!pebc) {
+		SSDFS_ERR("pointer on PEB container is NULL\n");
+		return -ERANGE;
+	}
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(thread_state->state != SSDFS_FLUSH_THREAD_PROCESS_SYNCFS);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return __ssdfs_process_syncfs_state(pebc);
+}
+
+/*
+ * ssdfs_process_fsync_state() - process FSYNC state
+ * @pebc: pointer on PEB container
+ *
+ * This function tries to process FSYNC state.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-ERANGE     - internal error.
+ */
+static inline
+int ssdfs_process_fsync_state(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_thread_state *thread_state = NULL;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	if (!pebc) {
+		SSDFS_ERR("pointer on PEB container is NULL\n");
+		return -ERANGE;
+	}
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(thread_state->state != SSDFS_FLUSH_THREAD_PROCESS_FSYNC);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return __ssdfs_process_syncfs_state(pebc);
 }
 
 /*
@@ -24594,6 +25130,62 @@ next_partial_step:
 		}
 		break;
 
+	case SSDFS_FLUSH_THREAD_PROCESS_SYNCFS:
+#ifdef CONFIG_SSDFS_TRACK_API_CALL
+		SSDFS_ERR("[FLUSH THREAD STATE] PROCESS SYNCFS REQUEST: "
+			  "seg_id %llu, peb_index %u\n",
+			  pebc->parent_si->seg_id,
+			  pebc->peb_index);
+#else
+		SSDFS_DBG("[FLUSH THREAD STATE] PROCESS SYNCFS REQUEST: "
+			  "seg_id %llu, peb_index %u\n",
+			  pebc->parent_si->seg_id,
+			  pebc->peb_index);
+#endif /* CONFIG_SSDFS_TRACK_API_CALL */
+
+		err = ssdfs_process_syncfs_state(pebc);
+
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("seg %llu, peb_index %u, unfinished_reqs %d\n",
+			  pebc->parent_si->seg_id, pebc->peb_index,
+			  thread_state->unfinished_reqs);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		if (err) {
+			goto repeat;
+		} else {
+			goto next_partial_step;
+		}
+		break;
+
+	case SSDFS_FLUSH_THREAD_PROCESS_FSYNC:
+#ifdef CONFIG_SSDFS_TRACK_API_CALL
+		SSDFS_ERR("[FLUSH THREAD STATE] PROCESS FSYNC REQUEST: "
+			  "seg_id %llu, peb_index %u\n",
+			  pebc->parent_si->seg_id,
+			  pebc->peb_index);
+#else
+		SSDFS_DBG("[FLUSH THREAD STATE] PROCESS FSYNC REQUEST: "
+			  "seg_id %llu, peb_index %u\n",
+			  pebc->parent_si->seg_id,
+			  pebc->peb_index);
+#endif /* CONFIG_SSDFS_TRACK_API_CALL */
+
+		err = ssdfs_process_fsync_state(pebc);
+
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("seg %llu, peb_index %u, unfinished_reqs %d\n",
+			  pebc->parent_si->seg_id, pebc->peb_index,
+			  thread_state->unfinished_reqs);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		if (err) {
+			goto repeat;
+		} else {
+			goto next_partial_step;
+		}
+		break;
+
 	case SSDFS_FLUSH_THREAD_DELEGATE_CREATE_ROLE:
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("[FLUSH THREAD STATE] DELEGATE CREATE ROLE: "
@@ -24695,7 +25287,7 @@ sleep_flush_thread:
 			updated_user_data_pages =
 				fsi->updated_user_data_pages;
 			flushing_user_data_requests =
-				fsi->flushing_user_data_requests;
+				atomic64_read(&fsi->flushing_user_data_requests);
 			spin_unlock(&fsi->volume_state_lock);
 
 			SSDFS_DBG("seg %llu, peb %llu, peb_type %#x, "
@@ -24839,7 +25431,17 @@ sleep_failed_flush_thread:
 		ssdfs_unregister_mapping_table_user(pebc, &is_maptbl_user);
 	}
 	wake_up_all(wait_queue);
-	wait_event_interruptible(*wait_queue,
-				 FLUSH_FAILED_THREAD_WAKE_CONDITION());
+
+	/*
+	 * Failed thread stays here till the stop request.
+	 * It only fails the requests that have been added after
+	 * the failure.
+	 */
+	do {
+		ssdfs_failed_flush_thread_reject_requests(pebc);
+		wait_event_interruptible(*wait_queue,
+				FLUSH_FAILED_THREAD_WAKE_CONDITION(pebc));
+	} while (!kthread_should_stop());
+
 	goto repeat;
 }

@@ -751,9 +751,6 @@ int ssdfs_prepare_current_segment_ids(struct ssdfs_fs_info *fsi,
 					__le64 *array,
 					size_t size)
 {
-	size_t count = size / sizeof(__le64);
-	int i;
-
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!fsi || !array);
 
@@ -771,34 +768,7 @@ int ssdfs_prepare_current_segment_ids(struct ssdfs_fs_info *fsi,
 
 	if (fsi->cur_segs) {
 		down_read(&fsi->cur_segs->lock);
-		for (i = 0; i < count; i++) {
-			struct ssdfs_segment_info *real_seg;
-			u64 seg;
-
-			if (!fsi->cur_segs->objects[i])
-				continue;
-
-			ssdfs_current_segment_lock(fsi->cur_segs->objects[i]);
-
-			real_seg = fsi->cur_segs->objects[i]->real_seg;
-			if (real_seg) {
-				seg = real_seg->seg_id;
-#ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("index %d, seg_id %llu\n",
-					  i, seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-				array[i] = cpu_to_le64(seg);
-			} else {
-				seg = fsi->cur_segs->objects[i]->seg_id;
-#ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("index %d, seg_id %llu\n",
-					  i, seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-				array[i] = cpu_to_le64(seg);
-			}
-
-			ssdfs_current_segment_unlock(fsi->cur_segs->objects[i]);
-		}
+		memcpy(array, fsi->cur_segs->seg_ids, size);
 		up_read(&fsi->cur_segs->lock);
 	}
 

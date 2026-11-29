@@ -284,8 +284,14 @@ void ssdfs_requests_queue_add_head_inc(struct ssdfs_fs_info *fsi,
 	}
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	ssdfs_requests_queue_add_head(rq, req);
+	/*
+	 * Account the request before adding it into the queue.
+	 * The flush thread can take, finish (decrement flush_reqs)
+	 * and free the request right after it becomes visible
+	 * in the queue.
+	 */
 	atomic64_inc(&fsi->flush_reqs);
+	ssdfs_requests_queue_add_head(rq, req);
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("flush_reqs %lld\n",
@@ -356,8 +362,14 @@ void ssdfs_requests_queue_add_tail_inc(struct ssdfs_fs_info *fsi,
 	}
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	ssdfs_requests_queue_add_tail(rq, req);
+	/*
+	 * Account the request before adding it into the queue.
+	 * The flush thread can take, finish (decrement flush_reqs)
+	 * and free the request right after it becomes visible
+	 * in the queue.
+	 */
 	atomic64_inc(&fsi->flush_reqs);
+	ssdfs_requests_queue_add_tail(rq, req);
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("flush_reqs %lld\n",
@@ -461,6 +473,41 @@ void ssdfs_requests_queue_remove_block(struct ssdfs_fs_info *fsi,
 }
 
 /*
+ * ssdfs_requests_queue_forget_user_data_request() - forget user data request
+ * @fsi: pointer on shared file system object
+ * @req: request
+ *
+ * A user data request is accounted (fsi->flushing_user_data_requests,
+ * SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED flag and, in debug build,
+ * fsi->user_data_requests_list) when it is added into the flush queue.
+ * The flush thread forgets it when the request is finished. If the request
+ * is removed from the queue without processing, then it has to be
+ * forgotten here. Otherwise, the counter is never decremented and,
+ * in debug build, the request is freed by the waiter while it is still
+ * in the list.
+ */
+static
+void ssdfs_requests_queue_forget_user_data_request(struct ssdfs_fs_info *fsi,
+						   struct ssdfs_segment_request *req)
+{
+	if (!(req->private.flags & SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED))
+		return;
+
+	req->private.flags &= ~SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	spin_lock(&fsi->requests_lock);
+	list_del_init(&req->user_data_requests_list);
+	spin_unlock(&fsi->requests_lock);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (atomic64_dec_if_positive(&fsi->flushing_user_data_requests) < 0)
+		SSDFS_WARN("fail to decrement\n");
+
+	wake_up_all(&fsi->finish_user_data_flush_wq);
+}
+
+/*
  * ssdfs_requests_queue_remove_all() - remove all requests from queue
  * @rq: requests queue
  * @err: error code
@@ -505,19 +552,6 @@ void ssdfs_requests_queue_remove_all(struct ssdfs_fs_info *fsi,
 
 		list_del(&req->list);
 
-		/*
-		 * The request is dropped without processing.
-		 * Exclude it from the count of requests in flight.
-		 * Otherwise, sync and unmount wait for the end of
-		 * the request forever. It has to be done before
-		 * the request is completed or freed.
-		 */
-		if (req->private.cmd == SSDFS_COMMIT_LOG_NOW) {
-			ssdfs_forget_commit_log_request(fsi,
-						req->place.start.seg_id);
-		} else
-			ssdfs_forget_user_data_flush_request(fsi, req);
-
 		if (err == -EROFS) {
 #ifdef CONFIG_SSDFS_DEBUG
 			SSDFS_DBG("delete request: "
@@ -546,6 +580,25 @@ void ssdfs_requests_queue_remove_all(struct ssdfs_fs_info *fsi,
 		}
 
 		atomic_set(&req->result.state, SSDFS_REQ_FAILED);
+
+		ssdfs_requests_queue_forget_user_data_request(fsi, req);
+
+		/*
+		 * Every COMMIT_LOG_NOW request is accounted in
+		 * fsi->commit_log_requests (and forgotten by
+		 * ssdfs_finish_update_request() when processed).
+		 * Otherwise, unmount waits for it.
+		 */
+		if (req->private.class == SSDFS_PEB_UPDATE_REQ &&
+		    req->private.cmd == SSDFS_COMMIT_LOG_NOW) {
+			ssdfs_forget_commit_log_request(fsi,
+						req->place.start.seg_id);
+		}
+
+		if (is_ssdfs_sync_request(req)) {
+			/* syncfs/fsync waiters shouldn't wait forever */
+			ssdfs_forget_sync_request(fsi, req);
+		}
 
 		switch (req->private.type) {
 		case SSDFS_REQ_SYNC:
@@ -615,10 +668,6 @@ struct ssdfs_segment_request *ssdfs_request_alloc(void)
 #ifdef CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING
 	atomic64_set(&ptr->writeback_folios, 0);
 #endif /* CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING */
-
-#ifdef CONFIG_SSDFS_DEBUG
-	INIT_LIST_HEAD(&ptr->user_data_requests_list);
-#endif /* CONFIG_SSDFS_DEBUG */
 
 	return ptr;
 }
@@ -723,6 +772,9 @@ void ssdfs_request_init(struct ssdfs_segment_request *req,
 	memset(req, 0, sizeof(struct ssdfs_segment_request));
 
 	INIT_LIST_HEAD(&req->list);
+#ifdef CONFIG_SSDFS_DEBUG
+	INIT_LIST_HEAD(&req->user_data_requests_list);
+#endif /* CONFIG_SSDFS_DEBUG */
 	atomic_set(&req->private.refs_count, 0);
 	init_waitqueue_head(&req->private.wait_queue);
 	ssdfs_request_content_init(&req->result.content);

@@ -351,7 +351,7 @@ ssdfs_blk2off_table_create(struct ssdfs_fs_info *fsi,
 			   int state);
 void ssdfs_blk2off_table_destroy(struct ssdfs_blk2off_table *table);
 int ssdfs_blk2off_table_partial_clean_init(struct ssdfs_blk2off_table *table,
-					   u16 peb_index);
+					   u64 seg_id, u16 peb_index);
 int ssdfs_blk2off_table_partial_init(struct ssdfs_blk2off_table *table,
 				     struct ssdfs_read_init_env *env,
 				     struct ssdfs_peb_info *pebi, u64 cno);
@@ -414,6 +414,8 @@ int ssdfs_blk2off_table_allocate_block(struct ssdfs_blk2off_table *table,
 					u16 *logical_blk);
 int ssdfs_blk2off_table_allocate_extent(struct ssdfs_blk2off_table *table,
 					u16 len, u32 max_blk,
+					struct ssdfs_blk2off_range *extent);
+int ssdfs_blk2off_table_cancel_extent_allocation(struct ssdfs_blk2off_table *table,
 					struct ssdfs_blk2off_range *extent);
 int ssdfs_blk2off_table_change_offset(struct ssdfs_blk2off_table *table,
 				      u16 logical_blk,

@@ -1048,7 +1048,14 @@ ssdfs_maptbl_correct_fragment_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 finish_fragment_correction:
 	up_write(&fdesc->lock);
 
-	if (!err) {
+	/*
+	 * The SSDFS_IGNORE_ERASE result doesn't change the fragment
+	 * (PEB keeps the pre-erase state and it will be erased later).
+	 * If no PEB has been erased, then no folio has been dirtied and
+	 * the fragment must not be marked as dirty. Otherwise, the flush
+	 * of mapping table fails because the fragment has no dirty folios.
+	 */
+	if (!err && erased_pebs > 0) {
 		if (is_ssdfs_maptbl_going_to_be_destroyed(tbl)) {
 			SSDFS_WARN("maptbl %p, "
 				  "fdesc %p, fragment_index %u, "
@@ -2089,6 +2096,26 @@ int ssdfs_maptbl_correct_max_erase_ops(struct ssdfs_fs_info *fsi,
 }
 
 /*
+ * ssdfs_maptbl_postpone_unfinished_erases() - postpone PEBs not erased
+ * @array: array of erase operation results
+ *
+ * Collected PEBs are in SSDFS_MAPTBL_UNDER_ERASE_STATE, and the next
+ * collection skips them. A PEB that hasn't been erased has to return
+ * to the pre-erase state by means of ssdfs_maptbl_correct_dirty_pebs().
+ * Otherwise, it will not be erased till the next mount.
+ */
+static void
+ssdfs_maptbl_postpone_unfinished_erases(struct ssdfs_erase_result_array *array)
+{
+	u32 i;
+
+	for (i = 0; i < array->size; i++) {
+		if (array->ptr[i].state == SSDFS_ERASE_RESULT_UNKNOWN)
+			array->ptr[i].state = SSDFS_ERASE_POSTPONED;
+	}
+}
+
+/*
  * ssdfs_maptbl_process_dirty_pebs() - process dirty PEBs
  * @tbl: mapping table object
  * @array: array of erase operation results
@@ -2103,6 +2130,7 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 	int max_erase_ops;
 	int erases_per_fragment = 0;
 	int state = SSDFS_MAPTBL_NO_ERASE;
+	int old_state;
 	int erased_pebs = 0;
 	int i;
 	int err = 0;
@@ -2166,15 +2194,24 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 			goto finish_dirty_pebs_processing;
 		}
 
-		state = atomic_cmpxchg(&fdesc->erase_op_state,
-					SSDFS_MAPTBL_NO_ERASE,
-					SSDFS_MAPTBL_ERASE_IN_PROGRESS);
-		if (state != SSDFS_MAPTBL_NO_ERASE) {
+		old_state = atomic_cmpxchg(&fdesc->erase_op_state,
+					   SSDFS_MAPTBL_NO_ERASE,
+					   SSDFS_MAPTBL_ERASE_IN_PROGRESS);
+		if (old_state != SSDFS_MAPTBL_NO_ERASE) {
+			/*
+			 * Another thread erases the fragment.
+			 */
 			err = -EBUSY;
 			SSDFS_DBG("erase operation is in progress\n");
 			goto finish_dirty_pebs_processing;
-		} else
-			state = SSDFS_MAPTBL_ERASE_IN_PROGRESS;
+		}
+
+		/*
+		 * The fragment is locked for erase operation now.
+		 * It must be unlocked on every exit path. Otherwise,
+		 * dirty PEBs of the fragment will never be erased.
+		 */
+		state = SSDFS_MAPTBL_ERASE_IN_PROGRESS;
 
 		erases_per_fragment = max_erase_ops - erased_pebs;
 		if (erases_per_fragment <= 0)
@@ -2200,8 +2237,14 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 			/* continue logic */
 			SSDFS_DBG("mapping table is starting migration\n");
 		} else if (is_ssdfs_maptbl_under_flush(fsi)) {
-			err = -EBUSY;
 			SSDFS_DBG("mapping table is under flush\n");
+			ssdfs_maptbl_postpone_unfinished_erases(array);
+			err = ssdfs_maptbl_correct_dirty_pebs(tbl, array);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to postpone erase: err %d\n",
+					  err);
+			} else
+				err = -EBUSY;
 			goto finish_dirty_pebs_processing;
 		}
 
@@ -2229,23 +2272,28 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 
 		wake_up_all(&tbl->erase_ops_end_wq);
 
-		if (i >= tbl->fragments_count) {
-			err = -ERANGE;
-			SSDFS_ERR("fragment_index %u >= fragments_count %u\n",
-				  i, tbl->fragments_count);
-		} else {
-			fdesc = ssdfs_maptbl_fragment_desc(tbl, i);
-			if (!fdesc) {
+finish_dirty_pebs_processing:
+		if (state == SSDFS_MAPTBL_ERASE_IN_PROGRESS) {
+			if (i >= tbl->fragments_count) {
 				err = -ERANGE;
-				SSDFS_ERR("fail to get fragment descriptor: "
-					  "index %u\n", i);
-			} else if (state == SSDFS_MAPTBL_ERASE_IN_PROGRESS) {
-				state = SSDFS_MAPTBL_NO_ERASE;
-				atomic_set(&fdesc->erase_op_state, state);
+				SSDFS_ERR("fragment_index %u >= "
+					  "fragments_count %u\n",
+					  i, tbl->fragments_count);
+			} else {
+				fdesc = ssdfs_maptbl_fragment_desc(tbl, i);
+				if (!fdesc) {
+					err = -ERANGE;
+					SSDFS_ERR("fail to get fragment "
+						  "descriptor: index %u\n", i);
+				} else {
+					atomic_set(&fdesc->erase_op_state,
+						   SSDFS_MAPTBL_NO_ERASE);
+				}
 			}
+
+			state = SSDFS_MAPTBL_NO_ERASE;
 		}
 
-finish_dirty_pebs_processing:
 		up_read(&tbl->tbl_lock);
 
 		if (is_unmount_in_progress(fsi))

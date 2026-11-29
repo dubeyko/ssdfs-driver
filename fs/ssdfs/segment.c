@@ -184,6 +184,7 @@ struct ssdfs_segment_info *ssdfs_segment_allocate_object(u64 seg_id)
 	atomic_set(&ptr->refs_count, 0);
 	init_waitqueue_head(&ptr->object_queue);
 	INIT_LIST_HEAD(&ptr->list);
+	INIT_LIST_HEAD(&ptr->sync_list);
 
 #ifdef CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING
 	atomic64_set(&ptr->writeback_folios, 0);
@@ -302,6 +303,16 @@ int ssdfs_segment_destroy_object(struct ssdfs_segment_info *si)
 	}
 
 	atomic_set(&si->obj_state, SSDFS_SEG_OBJECT_PRE_DELETED);
+
+	/*
+	 * Segment object has to be excluded from the sync_fs list
+	 * before checking the reference counter. Anybody who extracts
+	 * the segment object from the list receives the reference
+	 * under the list's lock. So, after this point, either
+	 * the reference has been already taken (and we will wait
+	 * its release) or nobody can find the object in the list.
+	 */
+	ssdfs_syncfs_segs_list_remove(si);
 
 	refs_count = atomic_read(&si->refs_count);
 
@@ -729,7 +740,7 @@ int ssdfs_segment_create_object(struct ssdfs_fs_info *fsi,
 
 destroy_blk2off_table:
 	for (j = 0; j < i; j++) {
-		pebc = SEG2PEBC(si, i);
+		pebc = SEG2PEBC(si, j);
 		if (!pebc)
 			continue;
 		ssdfs_peb_container_destroy(pebc);
@@ -2827,6 +2838,7 @@ int ssdfs_segment_read_block_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGE,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -2868,7 +2880,9 @@ int ssdfs_segment_read_block_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGE,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_read_block(si, req);
@@ -3701,6 +3715,62 @@ int ssdfs_remove_current_segment(struct ssdfs_current_segment *cur_seg)
 }
 
 /*
+ * ssdfs_register_user_data_segment() - register segment for sync_fs/fsync
+ * @si: segment object
+ * @batch: dirty memory folios batch (optional)
+ *
+ * This method adds the user data segment into the global list
+ * of segments for sync_fs. If @batch is defined, then the segment
+ * is added also into the list of segments of the regular file's inode
+ * that owns the folios of @batch. The fsync logic uses this list.
+ */
+static
+void ssdfs_register_user_data_segment(struct ssdfs_segment_info *si,
+				      struct ssdfs_dirty_folios_batch *batch)
+{
+	struct ssdfs_content_block *blk;
+	struct folio *folio;
+	struct inode *inode;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (si->seg_type != SSDFS_USER_DATA_SEG_TYPE)
+		return;
+
+	ssdfs_syncfs_segs_list_add(si);
+
+	if (!batch || batch->content.count == 0)
+		return;
+
+	blk = &batch->content.blocks[0];
+
+	if (folio_batch_count(&blk->batch) == 0)
+		return;
+
+	folio = blk->batch.folios[0];
+	if (!folio || !folio->mapping)
+		return;
+
+	inode = folio->mapping->host;
+	if (!inode || !S_ISREG(inode->i_mode))
+		return;
+
+	err = ssdfs_inode_fsync_segs_add(SSDFS_I(inode), si->seg_id);
+	if (unlikely(err)) {
+		/*
+		 * It is not critical error. The sync_fs
+		 * will commit the logs of the segment anyway.
+		 */
+		SSDFS_WARN("fail to add segment into fsync list: "
+			   "ino %llu, seg %llu, err %d\n",
+			   (u64)inode->i_ino, si->seg_id, err);
+	}
+}
+
+/*
  * ssdfs_add_request_into_create_queue() - add request into create queue
  * @cur_seg: current segment container
  * @pool: pool of segment requests [in|out]
@@ -3810,6 +3880,7 @@ int ssdfs_add_request_into_create_queue(struct ssdfs_current_segment *cur_seg,
 	ssdfs_request_prepare_internal_data(pool->req_class,
 					    pool->req_command,
 					    pool->req_type,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -3892,6 +3963,47 @@ int ssdfs_add_request_into_create_queue(struct ssdfs_current_segment *cur_seg,
 #endif /* CONFIG_SSDFS_DEBUG */
 	inode = folio->mapping->host;
 
+	ii = SSDFS_I(inode);
+	down_write(&ii->lock);
+	etree = SSDFS_EXTREE(ii);
+	if (!etree) {
+		err = ssdfs_extents_tree_create(fsi, ii);
+		if (unlikely(err)) {
+			up_write(&ii->lock);
+			SSDFS_ERR("fail to create extents tree: "
+				  "ino %llu, err %d\n",
+				  batch->requested_extent.ino, err);
+			goto fail_add_request_into_create_queue;
+		}
+
+		etree = SSDFS_EXTREE(ii);
+	}
+	up_write(&ii->lock);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!etree);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	/*
+	 * Add segment ID into the commit queue before adding
+	 * the extent into the extents tree. Nothing can fail
+	 * after adding the extent into the extents tree. Otherwise,
+	 * the extents tree would refer to the logical extent that
+	 * has no segment request and the allocation could not be
+	 * canceled. If adding the extent fails, the segment ID
+	 * in the commit queue results only in excessive commit.
+	 */
+	down_write(&etree->lock);
+	err = ssdfs_extents_tree_add_updated_seg_id(etree, si->seg_id);
+	up_write(&etree->lock);
+
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to add updated segment in queue: "
+			  "seg_id %llu, err %d\n",
+			  si->seg_id, err);
+		goto fail_add_request_into_create_queue;
+	}
+
 	err = ssdfs_extents_tree_add_extent(inode, req);
 	if (err) {
 		SSDFS_ERR("fail to add extent: "
@@ -3913,24 +4025,6 @@ int ssdfs_add_request_into_create_queue(struct ssdfs_current_segment *cur_seg,
 	inode_add_bytes(inode, data_bytes);
 	mark_inode_dirty(inode);
 
-	ii = SSDFS_I(inode);
-	etree = SSDFS_EXTREE(ii);
-
-#ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(!etree);
-#endif /* CONFIG_SSDFS_DEBUG */
-
-	down_write(&etree->lock);
-	err = ssdfs_extents_tree_add_updated_seg_id(etree, si->seg_id);
-	up_write(&etree->lock);
-
-	if (unlikely(err)) {
-		SSDFS_ERR("fail to add updated segment in queue: "
-			  "seg_id %llu, err %d\n",
-			  si->seg_id, err);
-		goto fail_add_request_into_create_queue;
-	}
-
 	batch->processed_blks += batch->allocated_extent.len;
 
 	if (batch->requested_extent.data_bytes > data_bytes) {
@@ -3949,6 +4043,7 @@ int ssdfs_add_request_into_create_queue(struct ssdfs_current_segment *cur_seg,
 	}
 
 	ssdfs_account_user_data_flush_request(si, req);
+	ssdfs_register_user_data_segment(si, batch);
 	ssdfs_segment_create_request_cno(si);
 
 	pool->pointers[pool->count] = req;
@@ -4000,7 +4095,7 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 	int free_blks;
 	int used_blks;
 	int invalid_blks;
-	int err, res = 0;
+	int err, err2;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!cur_seg || !pool || !batch || !allocated_blks);
@@ -4021,6 +4116,14 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 		  batch->requested_extent.data_bytes,
 		  reserved_blks);
 #endif /* CONFIG_SSDFS_DEBUG */
+
+	if (pool->count >= SSDFS_SEG_REQ_PTR_NUMBER_MAX) {
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("request pool is full: "
+			  "count %u\n", pool->count);
+#endif /* CONFIG_SSDFS_DEBUG */
+		return -ENOSPC;
+	}
 
 	blk_bmap = &si->blk_bmap;
 	capacity = ssdfs_segment_blk_bmap_get_capacity(blk_bmap);
@@ -4067,7 +4170,7 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 			  batch->requested_extent.logical_offset,
 			  batch->requested_extent.data_bytes);
 #endif /* CONFIG_SSDFS_DEBUG */
-		res = -EAGAIN;
+		return -EAGAIN;
 	} else if (unlikely(err)) {
 		free_blks = ssdfs_segment_blk_bmap_get_free_pages(blk_bmap);
 		used_blks = ssdfs_segment_blk_bmap_get_used_pages(blk_bmap);
@@ -4089,7 +4192,7 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 		SSDFS_ERR("fail to allocate logical extent: "
 			  "extent->len %u != reserved_blks %u\n",
 			  extent->len, reserved_blks);
-		return err;
+		goto cancel_extent_allocation;
 	}
 
 	*allocated_blks = extent->len;
@@ -4104,12 +4207,84 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 		return err;
 	} else if (unlikely(err)) {
 		SSDFS_ERR("fail to process extent: "
-			  "seg %llu, err %d\n",
-			  cur_seg->real_seg->seg_id, err);
+			  "seg %llu, extent (start %u, len %u), err %d\n",
+			  cur_seg->real_seg->seg_id,
+			  extent->start_lblk, extent->len, err);
+		goto cancel_extent_allocation;
+	}
+
+	return 0;
+
+cancel_extent_allocation:
+	/*
+	 * Nothing refers to the allocated logical extent.
+	 * Cancel the allocation. Otherwise, the logical blocks
+	 * will be lost and the reserved blocks will never be
+	 * released.
+	 */
+	err2 = ssdfs_blk2off_table_cancel_extent_allocation(table, extent);
+	if (unlikely(err2)) {
+		SSDFS_ERR("fail to cancel extent allocation: "
+			  "seg %llu, extent (start %u, len %u), err %d\n",
+			  si->seg_id, extent->start_lblk,
+			  extent->len, err2);
+		*allocated_blks = extent->len;
+	} else
+		*allocated_blks = 0;
+
+	return err;
+}
+
+/*
+ * ssdfs_segment_release_rest_reservation() - release rest of reservation
+ * @si: segment object
+ * @blk_bmap: segment block bitmap
+ * @reserved_blks: number of still reserved blocks
+ * @allocated_blks: number of blocks allocated by the last attempt
+ *
+ * This function releases the reserved blocks that have not been
+ * allocated in the offset translation table.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_segment_release_rest_reservation(struct ssdfs_segment_info *si,
+					   struct ssdfs_segment_blk_bmap *blk_bmap,
+					   u32 reserved_blks,
+					   u32 allocated_blks)
+{
+	u32 rest;
+	int err;
+
+	if (allocated_blks > reserved_blks) {
+		SSDFS_ERR("invalid state: "
+			  "allocated_blks %u, reserved_blks %u\n",
+			  allocated_blks, reserved_blks);
+		return -ERANGE;
+	}
+
+	rest = reserved_blks - allocated_blks;
+	if (rest == 0)
+		return 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg_id %llu, release reserved blocks %u\n",
+		  si->seg_id, rest);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	err = ssdfs_segment_blk_bmap_release_extent(blk_bmap, rest);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to release reserved blocks: "
+			  "seg_id %llu, count %u, err %d\n",
+			  si->seg_id, rest, err);
 		return err;
 	}
 
-	return res;
+	return 0;
 }
 
 /*
@@ -4140,8 +4315,7 @@ int ssdfs_segment_allocate_data_extent(struct ssdfs_current_segment *cur_seg,
 	u32 blks_count;
 	u32 reserved_blks = 0;
 	u32 allocated_blks;
-	int err = 0;
-	int err2;
+	int err = 0, err2;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!cur_seg || !pool || !batch);
@@ -4199,10 +4373,38 @@ int ssdfs_segment_allocate_data_extent(struct ssdfs_current_segment *cur_seg,
 				}
 
 				reserved_blks -= allocated_blks;
+			} else if (err2 == -ENOSPC) {
+				/*
+				 * Request pool is full. The caller will
+				 * process the pool and try again for
+				 * the rest of the batch. Release the rest
+				 * of reservation because it will be
+				 * reserved again.
+				 */
+				err = ssdfs_segment_release_rest_reservation(si,
+								blk_bmap,
+								reserved_blks,
+								allocated_blks);
+				if (!err)
+					err = -ENOSPC;
+				goto finish_allocate_extent;
 			} else if (unlikely(err2)) {
 				err = err2;
 				SSDFS_ERR("fail to allocate logical extent: "
 					  "err %d\n", err);
+
+				/*
+				 * Release the reserved blocks that have no
+				 * allocated logical blocks.
+				 */
+				err2 = ssdfs_segment_release_rest_reservation(si,
+								blk_bmap,
+								reserved_blks,
+								allocated_blks);
+				if (unlikely(err2)) {
+					SSDFS_ERR("fail to release reservation: "
+						  "err %d\n", err2);
+				}
 				goto finish_allocate_extent;
 			} else {
 				if (allocated_blks != reserved_blks) {
@@ -4251,10 +4453,38 @@ int ssdfs_segment_allocate_data_extent(struct ssdfs_current_segment *cur_seg,
 				}
 
 				reserved_blks -= allocated_blks;
+			} else if (err2 == -ENOSPC) {
+				/*
+				 * Request pool is full. The caller will
+				 * process the pool and try again for
+				 * the rest of the batch. Release the rest
+				 * of reservation because it will be
+				 * reserved again.
+				 */
+				err = ssdfs_segment_release_rest_reservation(si,
+								blk_bmap,
+								reserved_blks,
+								allocated_blks);
+				if (!err)
+					err = -ENOSPC;
+				goto finish_allocate_extent;
 			} else if (unlikely(err2)) {
 				err = err2;
 				SSDFS_ERR("fail to allocate logical extent: "
 					  "err %d\n", err);
+
+				/*
+				 * Release the reserved blocks that have no
+				 * allocated logical blocks.
+				 */
+				err2 = ssdfs_segment_release_rest_reservation(si,
+								blk_bmap,
+								reserved_blks,
+								allocated_blks);
+				if (unlikely(err2)) {
+					SSDFS_ERR("fail to release reservation: "
+						  "err %d\n", err2);
+				}
 				goto finish_allocate_extent;
 			} else {
 				if (allocated_blks != reserved_blks) {
@@ -5003,6 +5233,7 @@ add_new_current_segment:
 			}
 
 			ssdfs_account_user_data_flush_request(si, req);
+			ssdfs_register_user_data_segment(si, NULL);
 			ssdfs_segment_create_request_cno(si);
 
 			create_rq = &si->create_rq;
@@ -5097,7 +5328,9 @@ int __ssdfs_segment_add_block_sync(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_CREATE_BLOCK,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -5162,7 +5395,9 @@ int __ssdfs_segment_add_block_async(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_CREATE_BLOCK,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -5385,7 +5620,9 @@ int ssdfs_segment_migrate_zone_block_sync(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_MIGRATE_ZONE_USER_BLOCK,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -5447,7 +5684,9 @@ int ssdfs_segment_migrate_zone_block_async(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_MIGRATE_ZONE_USER_BLOCK,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -6110,6 +6349,7 @@ add_new_current_segment:
 		}
 
 		ssdfs_account_user_data_flush_request(si, req);
+		ssdfs_register_user_data_segment(si, NULL);
 		ssdfs_segment_create_request_cno(si);
 
 		create_rq = &si->create_rq;
@@ -6209,6 +6449,7 @@ int __ssdfs_segment_add_extent_sync(struct ssdfs_fs_info *fsi,
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_CREATE_EXTENT,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	down_read(&fsi->cur_segs->lock);
@@ -6261,6 +6502,7 @@ int __ssdfs_segment_add_extent_async(struct ssdfs_fs_info *fsi,
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_CREATE_EXTENT,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	down_read(&fsi->cur_segs->lock);
@@ -6478,7 +6720,9 @@ int ssdfs_segment_migrate_zone_extent_sync(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_MIGRATE_ZONE_USER_EXTENT,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -6540,7 +6784,9 @@ int ssdfs_segment_migrate_zone_extent_async(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_MIGRATE_ZONE_USER_EXTENT,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -6601,7 +6847,9 @@ int ssdfs_segment_move_peb_extent_sync(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_MOVE_PEB_USER_EXTENT,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -6663,7 +6911,9 @@ int ssdfs_segment_move_peb_extent_async(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_prepare_internal_data(req_class,
 					    SSDFS_MOVE_PEB_USER_EXTENT,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(fsi->sb),
+					    req);
 
 	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
@@ -7045,6 +7295,7 @@ int ssdfs_add_request_into_update_queue(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(pool->req_class,
 					    pool->req_command,
 					    pool->req_type,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	if (batch->place.start.seg_id != si->seg_id) {
@@ -7223,6 +7474,7 @@ int ssdfs_add_request_into_update_queue(struct ssdfs_segment_info *si,
 
 	default:
 		ssdfs_account_user_data_flush_request(si, req);
+		ssdfs_register_user_data_segment(si, batch);
 		break;
 	}
 
@@ -7444,6 +7696,7 @@ int __ssdfs_segment_update_block(struct ssdfs_segment_info *si,
 		}
 
 		ssdfs_account_user_data_flush_request(si, req);
+		ssdfs_register_user_data_segment(si, NULL);
 		break;
 	}
 
@@ -7500,6 +7753,7 @@ int ssdfs_segment_update_block_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_UPDATE_BLOCK,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -7549,7 +7803,9 @@ int ssdfs_segment_update_block_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_UPDATE_BLOCK,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_block(si, req);
@@ -7773,6 +8029,7 @@ int __ssdfs_segment_update_extent(struct ssdfs_segment_info *si,
 		}
 
 		ssdfs_account_user_data_flush_request(si, req);
+		ssdfs_register_user_data_segment(si, NULL);
 		break;
 	}
 
@@ -7829,6 +8086,7 @@ int ssdfs_segment_update_extent_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_UPDATE_EXTENT,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -7878,7 +8136,9 @@ int ssdfs_segment_update_extent_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_UPDATE_EXTENT,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
@@ -7914,6 +8174,7 @@ int ssdfs_segment_update_pre_alloc_block_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_PRE_ALLOC_UPDATE_REQ,
 					    SSDFS_UPDATE_PRE_ALLOC_BLOCK,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -7963,7 +8224,9 @@ int ssdfs_segment_update_pre_alloc_block_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_PRE_ALLOC_UPDATE_REQ,
 					    SSDFS_UPDATE_PRE_ALLOC_BLOCK,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
@@ -7999,6 +8262,7 @@ int ssdfs_segment_update_pre_alloc_extent_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_PRE_ALLOC_UPDATE_REQ,
 					    SSDFS_UPDATE_PRE_ALLOC_EXTENT,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8048,7 +8312,9 @@ int ssdfs_segment_update_pre_alloc_extent_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_PRE_ALLOC_UPDATE_REQ,
 					    SSDFS_UPDATE_PRE_ALLOC_EXTENT,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
@@ -8085,6 +8351,7 @@ int ssdfs_segment_node_diff_on_write_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_DIFF_ON_WRITE_REQ,
 					    SSDFS_BTREE_NODE_DIFF,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8135,7 +8402,9 @@ int ssdfs_segment_node_diff_on_write_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_DIFF_ON_WRITE_REQ,
 					    SSDFS_BTREE_NODE_DIFF,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
@@ -8172,6 +8441,7 @@ int ssdfs_segment_data_diff_on_write_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_DIFF_ON_WRITE_REQ,
 					    SSDFS_USER_DATA_DIFF,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8222,7 +8492,9 @@ int ssdfs_segment_data_diff_on_write_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_DIFF_ON_WRITE_REQ,
 					    SSDFS_USER_DATA_DIFF,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_block(si, req);
@@ -8259,6 +8531,7 @@ int ssdfs_segment_prepare_migration_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_START_MIGRATION_NOW,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8309,7 +8582,9 @@ int ssdfs_segment_prepare_migration_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_START_MIGRATION_NOW,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
@@ -8346,6 +8621,7 @@ int ssdfs_segment_commit_log_sync(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_COMMIT_LOG_NOW,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8396,7 +8672,9 @@ int ssdfs_segment_commit_log_async(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_COMMIT_LOG_NOW,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
@@ -8508,6 +8786,7 @@ int ssdfs_segment_commit_log_sync2(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_COMMIT_LOG_NOW,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8560,7 +8839,9 @@ int ssdfs_segment_commit_log_async2(struct ssdfs_segment_info *si,
 
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_COMMIT_LOG_NOW,
-					    req_type, req);
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_commit_log2(si, peb_index, req);
@@ -8642,10 +8923,12 @@ int ssdfs_segment_invalidate_peb_logical_extent(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 					    SSDFS_INVALIDATE_EXTENT,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	ssdfs_account_user_data_flush_request(si, req);
+	ssdfs_register_user_data_segment(si, NULL);
 	ssdfs_segment_create_request_cno(si);
 
 	rq = &pebc->update_rq;
@@ -8835,6 +9118,7 @@ int ssdfs_segment_migrate_range_async(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_COLLECT_GARBAGE_REQ,
 					    SSDFS_MIGRATE_RANGE,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8872,6 +9156,7 @@ int ssdfs_segment_migrate_pre_alloc_page_async(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_COLLECT_GARBAGE_REQ,
 					    SSDFS_MIGRATE_PRE_ALLOC_PAGE,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
@@ -8909,8 +9194,665 @@ int ssdfs_segment_migrate_fragment_async(struct ssdfs_segment_info *si,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_COLLECT_GARBAGE_REQ,
 					    SSDFS_MIGRATE_FRAGMENT,
 					    SSDFS_REQ_ASYNC,
+					    ssdfs_current_cno(si->fsi->sb),
 					    req);
 	ssdfs_request_define_segment(si->seg_id, req);
 
 	return __ssdfs_segment_update_extent(si, req);
+}
+
+/*
+ * ssdfs_segment_process_syncfs_sync() - manage syncfs execution
+ * @si: segment info
+ * @peb_index: PEB's index
+ * @req: segment request [in|out]
+ *
+ * This function manages syncfs execution.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_segment_process_syncfs_sync(struct ssdfs_segment_info *si,
+					u16 peb_index,
+					struct ssdfs_segment_request *req)
+{
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_requests_queue *rq;
+	wait_queue_head_t *wait;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si || !req);
+
+	SSDFS_DBG("seg %llu\n", si->seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (peb_index >= si->pebs_count) {
+		SSDFS_ERR("peb_index %u >= si->pebs_count %u\n",
+			  peb_index, si->pebs_count);
+		return -ERANGE;
+	}
+
+	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
+					    SSDFS_SYNC_FS,
+					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
+	ssdfs_request_define_segment(si->seg_id, req);
+
+	pebc = SEG2PEBC(si, peb_index);
+
+	if (!pebc) {
+		SSDFS_ERR("PEB container has not been allocated: "
+			  "seg %llu, peb_index %u\n",
+			  si->seg_id, peb_index);
+		return -ENOENT;
+	}
+
+	ssdfs_segment_create_request_cno(si);
+
+	ssdfs_account_sync_request(si->fsi, req);
+
+	rq = &pebc->update_rq;
+	ssdfs_requests_queue_add_head_inc(si->fsi, rq, req);
+
+	wait = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+	wake_up_all(wait);
+	wake_up_all(&si->fsi->pending_wq);
+
+	return 0;
+}
+
+/*
+ * ssdfs_segment_process_syncfs_async() - manage syncfs execution
+ * @si: segment info
+ * @req_type: request type
+ * @peb_index: PEB's index
+ * @req: segment request [in|out]
+ *
+ * This function manages syncfs execution.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_segment_process_syncfs_async(struct ssdfs_segment_info *si,
+					int req_type, u16 peb_index,
+					struct ssdfs_segment_request *req)
+{
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_requests_queue *rq;
+	wait_queue_head_t *wait;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si || !req);
+
+	SSDFS_DBG("seg %llu\n", si->seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (peb_index >= si->pebs_count) {
+		SSDFS_ERR("peb_index %u >= si->pebs_count %u\n",
+			  peb_index, si->pebs_count);
+		return -ERANGE;
+	}
+
+	switch (req_type) {
+	case SSDFS_REQ_ASYNC:
+	case SSDFS_REQ_ASYNC_NO_FREE:
+		/* expected request type */
+		break;
+
+	default:
+		SSDFS_ERR("unexpected request type %#x\n",
+			  req_type);
+		return -EINVAL;
+	}
+
+	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
+					    SSDFS_SYNC_FS,
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
+	ssdfs_request_define_segment(si->seg_id, req);
+
+	pebc = SEG2PEBC(si, peb_index);
+
+	if (!pebc) {
+		SSDFS_ERR("PEB container has not been allocated: "
+			  "seg %llu, peb_index %u\n",
+			  si->seg_id, peb_index);
+		return -ENOENT;
+	}
+
+	ssdfs_segment_create_request_cno(si);
+
+	ssdfs_account_sync_request(si->fsi, req);
+
+	rq = &pebc->update_rq;
+	ssdfs_requests_queue_add_head_inc(si->fsi, rq, req);
+
+	wait = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+	wake_up_all(wait);
+	wake_up_all(&si->fsi->pending_wq);
+
+	return 0;
+}
+
+/*
+ * ssdfs_segment_process_fsync_sync() - manage fsync execution
+ * @si: segment info
+ * @peb_index: PEB's index
+ * @req: segment request [in|out]
+ *
+ * This function manages fsync execution.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_segment_process_fsync_sync(struct ssdfs_segment_info *si,
+					u16 peb_index,
+					struct ssdfs_segment_request *req)
+{
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_requests_queue *rq;
+	wait_queue_head_t *wait;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si || !req);
+
+	SSDFS_DBG("seg %llu\n", si->seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (peb_index >= si->pebs_count) {
+		SSDFS_ERR("peb_index %u >= si->pebs_count %u\n",
+			  peb_index, si->pebs_count);
+		return -ERANGE;
+	}
+
+	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
+					    SSDFS_FSYNC,
+					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
+	ssdfs_request_define_segment(si->seg_id, req);
+
+	pebc = SEG2PEBC(si, peb_index);
+
+	if (!pebc) {
+		SSDFS_ERR("PEB container has not been allocated: "
+			  "seg %llu, peb_index %u\n",
+			  si->seg_id, peb_index);
+		return -ENOENT;
+	}
+
+	ssdfs_segment_create_request_cno(si);
+
+	ssdfs_account_sync_request(si->fsi, req);
+
+	rq = &pebc->update_rq;
+	ssdfs_requests_queue_add_head_inc(si->fsi, rq, req);
+
+	wait = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+	wake_up_all(wait);
+	wake_up_all(&si->fsi->pending_wq);
+
+	return 0;
+}
+
+/*
+ * ssdfs_segment_process_fsync_async() - manage fsync execution
+ * @si: segment info
+ * @peb_index: PEB's index
+ * @req_type: request type
+ * @req: segment request [in|out]
+ *
+ * This function manages fsync execution.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_segment_process_fsync_async(struct ssdfs_segment_info *si,
+					int req_type, u16 peb_index,
+					struct ssdfs_segment_request *req)
+{
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_requests_queue *rq;
+	wait_queue_head_t *wait;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si || !req);
+
+	SSDFS_DBG("seg %llu\n", si->seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (peb_index >= si->pebs_count) {
+		SSDFS_ERR("peb_index %u >= si->pebs_count %u\n",
+			  peb_index, si->pebs_count);
+		return -ERANGE;
+	}
+
+	switch (req_type) {
+	case SSDFS_REQ_ASYNC:
+	case SSDFS_REQ_ASYNC_NO_FREE:
+		/* expected request type */
+		break;
+
+	default:
+		SSDFS_ERR("unexpected request type %#x\n",
+			  req_type);
+		return -EINVAL;
+	}
+
+	ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
+					    SSDFS_FSYNC,
+					    req_type,
+					    ssdfs_current_cno(si->fsi->sb),
+					    req);
+	ssdfs_request_define_segment(si->seg_id, req);
+
+	pebc = SEG2PEBC(si, peb_index);
+
+	if (!pebc) {
+		SSDFS_ERR("PEB container has not been allocated: "
+			  "seg %llu, peb_index %u\n",
+			  si->seg_id, peb_index);
+		return -ENOENT;
+	}
+
+	ssdfs_segment_create_request_cno(si);
+
+	ssdfs_account_sync_request(si->fsi, req);
+
+	rq = &pebc->update_rq;
+	ssdfs_requests_queue_add_head_inc(si->fsi, rq, req);
+
+	wait = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+	wake_up_all(wait);
+	wake_up_all(&si->fsi->pending_wq);
+
+	return 0;
+}
+
+/******************************************************************************
+ *              LISTS OF USER DATA SEGMENTS FOR SYNC_FS/FSYNC                 *
+ ******************************************************************************/
+
+/*
+ * ssdfs_syncfs_segs_list_init() - initialize sync_fs list of segments
+ * @ptr: list of user data segments
+ */
+void ssdfs_syncfs_segs_list_init(struct ssdfs_user_data_segs_list *ptr)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!ptr);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	spin_lock_init(&ptr->lock);
+	INIT_LIST_HEAD(&ptr->list);
+}
+
+/*
+ * is_ssdfs_syncfs_segs_list_empty() - check that sync_fs list is empty
+ * @fsi: pointer on shared file system object
+ */
+bool is_ssdfs_syncfs_segs_list_empty(struct ssdfs_fs_info *fsi)
+{
+	bool is_empty;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	spin_lock(&fsi->syncfs_segs.lock);
+	is_empty = list_empty(&fsi->syncfs_segs.list);
+	spin_unlock(&fsi->syncfs_segs.lock);
+
+	return is_empty;
+}
+
+/*
+ * ssdfs_syncfs_segs_list_count() - get number of segments in sync_fs list
+ * @fsi: pointer on shared file system object
+ */
+size_t ssdfs_syncfs_segs_list_count(struct ssdfs_fs_info *fsi)
+{
+	size_t count;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	spin_lock(&fsi->syncfs_segs.lock);
+	count = list_count_nodes(&fsi->syncfs_segs.list);
+	spin_unlock(&fsi->syncfs_segs.lock);
+
+	return count;
+}
+
+/*
+ * ssdfs_syncfs_segs_list_add() - add user data segment into sync_fs list
+ * @si: segment object
+ *
+ * This method adds the user data segment into the global
+ * list of segments for sync_fs. If the segment is in the list
+ * already, then nothing will be done. The list doesn't keep
+ * the reference on the segment object.
+ */
+void ssdfs_syncfs_segs_list_add(struct ssdfs_segment_info *si)
+{
+	struct ssdfs_user_data_segs_list *ptr;
+	bool is_added = false;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si || !si->fsi);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (si->seg_type != SSDFS_USER_DATA_SEG_TYPE)
+		return;
+
+	ptr = &si->fsi->syncfs_segs;
+
+	spin_lock(&ptr->lock);
+	switch (atomic_read(&si->obj_state)) {
+	case SSDFS_SEG_OBJECT_PRE_DELETED:
+		/* segment object is under destruction */
+		break;
+
+	default:
+		if (list_empty(&si->sync_list)) {
+			list_add_tail(&si->sync_list, &ptr->list);
+			is_added = true;
+		}
+		break;
+	}
+	spin_unlock(&ptr->lock);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg %llu, is_added %#x\n",
+		  si->seg_id, is_added);
+#endif /* CONFIG_SSDFS_DEBUG */
+}
+
+/*
+ * ssdfs_syncfs_segs_list_remove() - remove segment from sync_fs list
+ * @si: segment object
+ *
+ * This method is used by segment object's destruction logic.
+ */
+void ssdfs_syncfs_segs_list_remove(struct ssdfs_segment_info *si)
+{
+	struct ssdfs_user_data_segs_list *ptr;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!si);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (!si->fsi)
+		return;
+
+	ptr = &si->fsi->syncfs_segs;
+
+	spin_lock(&ptr->lock);
+	if (!list_empty(&si->sync_list))
+		list_del_init(&si->sync_list);
+	spin_unlock(&ptr->lock);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg %llu\n", si->seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+}
+
+/*
+ * ssdfs_syncfs_segs_list_extract_first() - extract first segment
+ * @fsi: pointer on shared file system object
+ *
+ * This method extracts the first segment object from sync_fs list.
+ * The reference on the segment object is taken under the list's lock.
+ * The caller is responsible to call ssdfs_segment_put_object().
+ * If the caller fails to process the segment, then it can return
+ * the segment into the list by means of ssdfs_syncfs_segs_list_add().
+ *
+ * RETURN:
+ * [success] - pointer on segment object.
+ * [failure] - NULL (list is empty).
+ */
+struct ssdfs_segment_info *
+ssdfs_syncfs_segs_list_extract_first(struct ssdfs_fs_info *fsi)
+{
+	struct ssdfs_user_data_segs_list *ptr;
+	struct ssdfs_segment_info *si = NULL;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	ptr = &fsi->syncfs_segs;
+
+	spin_lock(&ptr->lock);
+	si = list_first_entry_or_null(&ptr->list,
+				      struct ssdfs_segment_info,
+				      sync_list);
+	if (si) {
+		list_del_init(&si->sync_list);
+		ssdfs_segment_get_object(si);
+	}
+	spin_unlock(&ptr->lock);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg %llu\n", si ? si->seg_id : U64_MAX);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return si;
+}
+
+/*
+ * ssdfs_inode_fsync_segs_init() - initialize inode's set of segments
+ * @ii: inode info
+ */
+void ssdfs_inode_fsync_segs_init(struct ssdfs_inode_info *ii)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!ii);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	xa_init(&ii->fsync_segs);
+}
+
+/*
+ * is_ssdfs_inode_fsync_segs_empty() - check that inode's set is empty
+ * @ii: inode info
+ */
+bool is_ssdfs_inode_fsync_segs_empty(struct ssdfs_inode_info *ii)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!ii);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return xa_empty(&ii->fsync_segs);
+}
+
+/*
+ * ssdfs_inode_fsync_segs_add() - add segment into inode's set
+ * @ii: inode info
+ * @seg_id: segment ID
+ *
+ * This method adds the segment ID into the inode's set of
+ * user data segments. The set is the XArray that is indexed
+ * by segment ID. If the segment ID is in the set already,
+ * then nothing will be done. The check of presence is
+ * lockless and it doesn't require any traversal.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - segment ID cannot be used as XArray index.
+ * %-ENOMEM     - fail to allocate memory.
+ */
+int ssdfs_inode_fsync_segs_add(struct ssdfs_inode_info *ii, u64 seg_id)
+{
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!ii);
+
+	SSDFS_DBG("ino %llu, seg %llu\n",
+		  (u64)ii->vfs_inode.i_ino, seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (unlikely(seg_id > ULONG_MAX)) {
+		/* it is possible on 32-bit platforms only */
+		SSDFS_WARN("segment ID is out of XArray index range: "
+			   "ino %llu, seg %llu\n",
+			   (u64)ii->vfs_inode.i_ino, seg_id);
+		return -ERANGE;
+	}
+
+	/* fast path: segment is in the set already */
+	if (xa_load(&ii->fsync_segs, (unsigned long)seg_id))
+		return 0;
+
+	err = xa_insert(&ii->fsync_segs, (unsigned long)seg_id,
+			xa_mk_value(0), GFP_NOFS);
+	if (err == -EBUSY) {
+		/* concurrent thread has added the segment */
+		err = 0;
+	}
+
+	return err;
+}
+
+/*
+ * ssdfs_inode_fsync_segs_extract_next() - extract next segment ID
+ * @ii: inode info
+ * @index: search cursor [in|out]
+ * @seg_id: pointer on segment ID [out]
+ *
+ * This method finds the first segment ID that is equal or
+ * greater than @index, removes it from the inode's set and
+ * stores the found segment ID into @index. The caller has to
+ * increment @index (if it is not ULONG_MAX) before the next call.
+ * The segment object could be absent in the segments tree because
+ * it was destroyed after adding into the set. The caller needs to
+ * use ssdfs_segment_tree_find() and to ignore the -ENODATA case.
+ * If the caller fails to process the segment, then it can return
+ * the segment into the set by means of ssdfs_inode_fsync_segs_add().
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENODATA     - no segment ID starting from @index.
+ */
+int ssdfs_inode_fsync_segs_extract_next(struct ssdfs_inode_info *ii,
+					unsigned long *index,
+					u64 *seg_id)
+{
+	void *entry;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!ii || !index || !seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	*seg_id = U64_MAX;
+
+	xa_lock(&ii->fsync_segs);
+	entry = xa_find(&ii->fsync_segs, index, ULONG_MAX, XA_PRESENT);
+	if (entry)
+		__xa_erase(&ii->fsync_segs, *index);
+	xa_unlock(&ii->fsync_segs);
+
+	if (!entry)
+		return -ENODATA;
+
+	*seg_id = (u64)*index;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("ino %llu, seg %llu\n",
+		  (u64)ii->vfs_inode.i_ino, *seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return 0;
+}
+
+/*
+ * ssdfs_inode_fsync_segs_destroy() - destroy inode's set of segments
+ * @ii: inode info
+ */
+void ssdfs_inode_fsync_segs_destroy(struct ssdfs_inode_info *ii)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!ii);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	/* entries are values, nothing to free */
+	xa_destroy(&ii->fsync_segs);
+}
+
+/*
+ * ssdfs_peb_has_dirty_log() - check that PEB's current log is dirty
+ * @pebi: PEB object (could be NULL)
+ */
+static inline
+bool ssdfs_peb_has_dirty_log(struct ssdfs_peb_info *pebi)
+{
+	bool is_dirty;
+
+	if (!pebi)
+		return false;
+
+	ssdfs_peb_current_log_lock(pebi);
+	is_dirty = ssdfs_peb_has_dirty_folios(pebi);
+	ssdfs_peb_current_log_unlock(pebi);
+
+	return is_dirty;
+}
+
+/*
+ * is_ssdfs_peb_container_need_sync() - check that PEB needs syncfs/fsync
+ * @pebc: PEB container
+ *
+ * This method checks that PEB container has requests in
+ * create/update queues or has dirty folios in the current log
+ * of source or destination PEB. Only such PEB needs to receive
+ * SYNC_FS/FSYNC request.
+ */
+bool is_ssdfs_peb_container_need_sync(struct ssdfs_peb_container *pebc)
+{
+	bool need_sync = false;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebc);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (is_peb_container_empty(pebc))
+		return false;
+
+	if (have_flush_requests(pebc)) {
+		need_sync = true;
+		goto finish_check;
+	}
+
+	ssdfs_peb_container_lock(pebc);
+	need_sync = ssdfs_peb_has_dirty_log(pebc->src_peb) ||
+			ssdfs_peb_has_dirty_log(pebc->dst_peb);
+	ssdfs_peb_container_unlock(pebc);
+
+finish_check:
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg %llu, peb_index %u, need_sync %#x\n",
+		  pebc->parent_si->seg_id, pebc->peb_index, need_sync);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return need_sync;
 }

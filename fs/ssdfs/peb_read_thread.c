@@ -12058,6 +12058,27 @@ int ssdfs_peb_init_clean_metadata_state(struct ssdfs_peb_container *pebc,
 	fsi = pebc->parent_si->fsi;
 	si = pebc->parent_si;
 
+	/*
+	 * A segment created in SSDFS_SEG_CLEAN state has the block
+	 * bitmap and the offsets translation table completely
+	 * initialized at creation time. Then the PEB container's
+	 * creation doesn't wait for this request and the PEB can
+	 * receive data, become exhausted, and start migration
+	 * before the read thread processes this request.
+	 * Nothing needs to be initialized in such case.
+	 */
+	if (ssdfs_peb_blk_bmap_initialized(&si->blk_bmap.peb[pebc->peb_index]) &&
+	    ssdfs_blk2off_table_initialized(si->blk2off_table,
+					    pebc->peb_index)) {
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("metadata is initialized already: "
+			  "seg %llu, peb_index %u, items_state %#x\n",
+			  si->seg_id, pebc->peb_index,
+			  atomic_read(&pebc->items_state));
+#endif /* CONFIG_SSDFS_DEBUG */
+		goto finish_init_clean_metadata_state;
+	}
+
 	items_state = atomic_read(&pebc->items_state);
 	switch(items_state) {
 	case SSDFS_PEB1_SRC_CONTAINER:
@@ -12068,7 +12089,8 @@ int ssdfs_peb_init_clean_metadata_state(struct ssdfs_peb_container *pebc,
 	default:
 		SSDFS_WARN("invalid items_state %#x\n",
 			   items_state);
-		return -ERANGE;
+		err = -ERANGE;
+		goto finish_init_clean_metadata_state;
 	};
 
 	err = ssdfs_segment_blk_bmap_partial_clean_init(&si->blk_bmap,
@@ -12078,20 +12100,21 @@ int ssdfs_peb_init_clean_metadata_state(struct ssdfs_peb_container *pebc,
 			  "seg %llu, peb_index %u, err %d\n",
 			  pebc->parent_si->seg_id,
 			  pebc->peb_index, err);
-		goto fail_init_clean_metadata_state;
+		goto finish_init_clean_metadata_state;
 	}
 
 	err = ssdfs_blk2off_table_partial_clean_init(si->blk2off_table,
+						     si->seg_id,
 						     pebc->peb_index);
 	if (unlikely(err)) {
 		SSDFS_ERR("fail to initialize blk2off table: "
 			  "seg %llu, peb_index %u, err %d\n",
 			  pebc->parent_si->seg_id,
 			  pebc->peb_index, err);
-		goto fail_init_clean_metadata_state;
+		goto finish_init_clean_metadata_state;
 	}
 
-fail_init_clean_metadata_state:
+finish_init_clean_metadata_state:
 	complete(&req->result.wait);
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
@@ -13681,6 +13704,7 @@ int ssdfs_peb_read_segbmap_first_folio(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGE,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req);
@@ -13859,6 +13883,7 @@ int ssdfs_peb_read_segbmap_folios(struct ssdfs_peb_container *pebc,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGES_READAHEAD,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	ssdfs_request_define_segment(pebc->parent_si->seg_id, req);
@@ -14292,6 +14317,7 @@ int ssdfs_peb_read_maptbl_fragment(struct ssdfs_peb_container *pebc,
 		ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 						    SSDFS_READ_PAGES_READAHEAD,
 						    SSDFS_REQ_SYNC,
+						    ssdfs_current_cno(fsi->sb),
 						    req);
 
 		ssdfs_request_define_segment(pebc->parent_si->seg_id, req);

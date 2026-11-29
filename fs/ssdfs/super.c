@@ -190,6 +190,7 @@ struct inode *ssdfs_alloc_inode(struct super_block *sb)
 	ii->dentries_tree = NULL;
 	ii->xattrs_tree = NULL;
 	ii->inline_file = NULL;
+	ssdfs_inode_fsync_segs_init(ii);
 	memset(&ii->raw_inode, 0, sizeof(struct ssdfs_inode));
 #ifdef CONFIG_SSDFS_QUOTA
 	memset(ii->i_dquot, 0, sizeof(ii->i_dquot));
@@ -225,6 +226,8 @@ void ssdfs_destroy_btree_of_inode(struct inode *inode)
 		ssdfs_destroy_inline_file_buffer(inode);
 		ii->inline_file = NULL;
 	}
+
+	ssdfs_inode_fsync_segs_destroy(ii);
 }
 
 void ssdfs_destroy_and_decrement_btree_of_inode(struct inode *inode)
@@ -421,7 +424,6 @@ void wait_unfinished_read_data_requests(struct ssdfs_fs_info *fsi)
 		wait_queue_head_t *wq = &fsi->finish_user_data_read_wq;
 		u64 old_read_requests, new_read_requests;
 		int number_of_tries = 0;
-		int err;
 
 		while (number_of_tries < SSDFS_UNMOUNT_NUMBER_OF_TRIES) {
 			spin_lock(&fsi->volume_state_lock);
@@ -456,9 +458,9 @@ void wait_unfinished_read_data_requests(struct ssdfs_fs_info *fsi)
 
 			SSDFS_WARN("there are unfinished requests: "
 				   "unfinished_read_data_requests %llu, "
-				   "number_of_tries %d, err %d\n",
+				   "number_of_tries %d\n",
 				   new_read_requests,
-				   number_of_tries, err);
+				   number_of_tries);
 		}
 	}
 }
@@ -468,9 +470,7 @@ bool unfinished_user_data_requests_exist(struct ssdfs_fs_info *fsi)
 {
 	u64 flush_requests = 0;
 
-	spin_lock(&fsi->volume_state_lock);
-	flush_requests = fsi->flushing_user_data_requests;
-	spin_unlock(&fsi->volume_state_lock);
+	flush_requests = atomic64_read(&fsi->flushing_user_data_requests);
 
 	return flush_requests > 0;
 }
@@ -527,10 +527,8 @@ void wait_unfinished_user_data_requests(struct ssdfs_fs_info *fsi)
 		int err;
 
 		while (number_of_tries < SSDFS_UNMOUNT_NUMBER_OF_TRIES) {
-			spin_lock(&fsi->volume_state_lock);
 			old_flush_requests =
-				fsi->flushing_user_data_requests;
-			spin_unlock(&fsi->volume_state_lock);
+			    atomic64_read(&fsi->flushing_user_data_requests);
 
 			DEFINE_WAIT_FUNC(wait, woken_wake_function);
 			add_wait_queue(wq, &wait);
@@ -542,10 +540,8 @@ void wait_unfinished_user_data_requests(struct ssdfs_fs_info *fsi)
 			if (!unfinished_user_data_requests_exist(fsi))
 				break;
 
-			spin_lock(&fsi->volume_state_lock);
 			new_flush_requests =
-				fsi->flushing_user_data_requests;
-			spin_unlock(&fsi->volume_state_lock);
+			    atomic64_read(&fsi->flushing_user_data_requests);
 
 			if (old_flush_requests != new_flush_requests) {
 				if (number_of_tries > 0)
@@ -555,10 +551,8 @@ void wait_unfinished_user_data_requests(struct ssdfs_fs_info *fsi)
 		}
 
 		if (unfinished_user_data_requests_exist(fsi)) {
-			spin_lock(&fsi->volume_state_lock);
 			new_flush_requests =
-				fsi->flushing_user_data_requests;
-			spin_unlock(&fsi->volume_state_lock);
+			    atomic64_read(&fsi->flushing_user_data_requests);
 
 			SSDFS_WARN("there are unfinished requests: "
 				   "unfinished_user_data_requests %llu, "
@@ -702,9 +696,152 @@ int ssdfs_sync_metadata(struct ssdfs_fs_info *fsi)
 	return err;
 }
 
+/*
+ * ssdfs_issue_syncfs_requests() - send SYNC_FS requests into segment's PEBs
+ * @fsi: pointer on shared file system object
+ * @si: user data segment object
+ *
+ * This method sends SYNC_FS request into every PEB of the segment
+ * that has requests in create/update queues or dirty folios.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM     - fail to allocate memory.
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_issue_syncfs_requests(struct ssdfs_fs_info *fsi,
+				struct ssdfs_segment_info *si)
+{
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_segment_request *req;
+	u16 i;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi || !si);
+
+	SSDFS_DBG("seg %llu, pebs_count %u\n",
+		  si->seg_id, si->pebs_count);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	for (i = 0; i < si->pebs_count; i++) {
+		pebc = SEG2PEBC(si, i);
+		if (!pebc)
+			continue;
+
+		if (!is_ssdfs_peb_container_need_sync(pebc))
+			continue;
+
+		req = ssdfs_request_alloc();
+		if (IS_ERR_OR_NULL(req)) {
+			err = (req == NULL ? -ENOMEM : PTR_ERR(req));
+			SSDFS_ERR("fail to allocate segment request: "
+				  "seg %llu, peb_index %u, err %d\n",
+				  si->seg_id, i, err);
+			return err;
+		}
+
+		ssdfs_request_init(req, fsi->pagesize);
+		ssdfs_get_request(req);
+
+		err = ssdfs_segment_process_syncfs_async(si, SSDFS_REQ_ASYNC,
+							 i, req);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to send syncfs request: "
+				  "seg %llu, peb_index %u, err %d\n",
+				  si->seg_id, i, err);
+			ssdfs_put_request(req);
+			ssdfs_request_free(req, si);
+			return err;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * ssdfs_sync_user_data_segments() - commit logs of user data segments
+ * @fsi: pointer on shared file system object
+ *
+ * This method traverses the list of user data segments that
+ * have received user data since the last sync_fs, sends
+ * SYNC_FS requests into PEBs that need to commit the log,
+ * and waits the end of the requests processing.
+ *
+ * The number of traversed segments is limited by the size
+ * of the list at the beginning of the method. Segments
+ * that are added into the list during the traversal
+ * will be processed by the next sync_fs.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM       - fail to allocate memory.
+ * %-ERANGE       - internal error.
+ * %-ERESTARTSYS  - waiting has been interrupted by fatal signal.
+ */
+static
+int ssdfs_sync_user_data_segments(struct ssdfs_fs_info *fsi)
+{
+	struct ssdfs_segment_info *si;
+	size_t count, i;
+	int res;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	count = ssdfs_syncfs_segs_list_count(fsi);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("user data segments count %zu\n", count);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	for (i = 0; i < count; i++) {
+		si = ssdfs_syncfs_segs_list_extract_first(fsi);
+		if (!si)
+			break;
+
+		res = ssdfs_issue_syncfs_requests(fsi, si);
+		if (unlikely(res)) {
+			SSDFS_ERR("fail to sync segment: "
+				  "seg %llu, err %d\n",
+				  si->seg_id, res);
+			/* next sync_fs will try to sync the segment again */
+			ssdfs_syncfs_segs_list_add(si);
+
+			if (!err)
+				err = res;
+		}
+
+		ssdfs_segment_put_object(si);
+	}
+
+	/*
+	 * Wait all syncfs requests. The counter is shared
+	 * with fsync requests, so, it includes requests
+	 * of concurrent sync_fs/fsync calls.
+	 */
+	res = ssdfs_wait_unfinished_sync_requests(fsi);
+	if (unlikely(res)) {
+		SSDFS_ERR("fail to wait syncfs requests: err %d\n", res);
+
+		if (!err)
+			err = res;
+	}
+
+	return err;
+}
+
 static int ssdfs_sync_fs(struct super_block *sb, int wait)
 {
 	struct ssdfs_fs_info *fsi;
+	int res;
 	int err = 0;
 
 	fsi = SSDFS_FS_I(sb);
@@ -732,7 +869,19 @@ static int ssdfs_sync_fs(struct super_block *sb, int wait)
 	wake_up_all(&fsi->pending_wq);
 	wait_unfinished_user_data_requests(fsi);
 
+	/*
+	 * Logs of user data PEBs have to be committed
+	 * before the metadata flush.
+	 */
+	res = ssdfs_sync_user_data_segments(fsi);
+	if (unlikely(res)) {
+		SSDFS_ERR("fail to sync user data segments: err %d\n",
+			  res);
+	}
+
 	err = ssdfs_sync_metadata(fsi);
+	if (!err)
+		err = res;
 
 	wake_up_all(&fsi->pending_wq);
 
@@ -2074,7 +2223,9 @@ static int ssdfs_snapshot_new_sb_pebs_array(struct super_block *sb)
 
 		ssdfs_request_prepare_internal_data(SSDFS_GLOBAL_FSCK_REQ,
 					SSDFS_FSCK_ERASE_RE_WRITE_SB_SNAP_SEG,
-					SSDFS_REQ_ASYNC_NO_FREE, req);
+					SSDFS_REQ_ASYNC_NO_FREE,
+					ssdfs_current_cno(sb),
+					req);
 
 		rq = &fsi->global_fsck.rq;
 		ssdfs_requests_queue_add_tail_inc(fsi, rq, req);
@@ -3665,6 +3816,8 @@ static int ssdfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	init_waitqueue_head(&fs_info->finish_user_data_read_wq);
 	init_waitqueue_head(&fs_info->finish_user_data_flush_wq);
 	init_waitqueue_head(&fs_info->finish_commit_log_flush_wq);
+	ssdfs_syncfs_segs_list_init(&fs_info->syncfs_segs);
+	ssdfs_sync_requests_counter_init(&fs_info->syncfs_reqs);
 	atomic_set(&fs_info->maptbl_users, 0);
 	init_waitqueue_head(&fs_info->maptbl_users_wq);
 	atomic_set(&fs_info->segbmap_users, 0);
@@ -3700,9 +3853,10 @@ static int ssdfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	spin_lock(&fs_info->volume_state_lock);
 	fs_feature_compat = fs_info->fs_feature_compat;
+	spin_unlock(&fs_info->volume_state_lock);
+
 	fs_info->max_user_data_flush_reqs =
 			ssdfs_calculate_max_user_data_flush_reqs(fs_info);
-	spin_unlock(&fs_info->volume_state_lock);
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
 	SSDFS_ERR("create device group started...\n");
@@ -4157,7 +4311,7 @@ static inline
 void wait_unfinished_commit_log_requests(struct ssdfs_fs_info *fsi)
 {
 	if (unfinished_commit_log_requests_exist(fsi)) {
-		wait_queue_head_t *wq = &fsi->finish_user_data_flush_wq;
+		wait_queue_head_t *wq = &fsi->finish_commit_log_flush_wq;
 		u64 old_commit_requests, new_commit_requests;
 		int number_of_tries = 0;
 		int err;

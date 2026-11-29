@@ -1441,6 +1441,7 @@ int __ssdfs_btree_node_prepare_content(struct ssdfs_fs_info *fsi,
 	ssdfs_request_prepare_internal_data(SSDFS_PEB_READ_REQ,
 					    SSDFS_READ_PAGES_READAHEAD,
 					    SSDFS_REQ_SYNC,
+					    ssdfs_current_cno(fsi->sb),
 					    req);
 
 	table = (*si)->blk2off_table;
@@ -4143,7 +4144,9 @@ int ssdfs_btree_deleted_node_commit_log(struct ssdfs_btree_node *node)
 
 		ssdfs_request_prepare_internal_data(SSDFS_PEB_UPDATE_REQ,
 						    SSDFS_COMMIT_LOG_NOW,
-						    SSDFS_REQ_ASYNC, req);
+						    SSDFS_REQ_ASYNC,
+						    ssdfs_current_cno(fsi->sb),
+						    req);
 		ssdfs_request_define_segment(si->seg_id, req);
 		ssdfs_account_commit_log_request(si);
 

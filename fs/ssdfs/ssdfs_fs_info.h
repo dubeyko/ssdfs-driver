@@ -501,6 +501,39 @@ struct ssdfs_btree_nodes_list {
 };
 
 /*
+ * struct ssdfs_sync_requests_counter - counter of syncfs/fsync requests
+ * @count: number of unfinished syncfs/fsync requests
+ * @wait_queue: wait queue for waiting the end of requests processing
+ *
+ * The syncfs/fsync logic sends SSDFS_SYNC_FS/SSDFS_FSYNC requests
+ * into PEBs of user data segments. Every sent request increments
+ * the counter. The flush thread decrements the counter when the request
+ * has been processed (log has been committed). The sync_fs/fsync methods
+ * can wait on @wait_queue until @count drops to zero.
+ * The same counter is used for SYNC_FS and FSYNC requests.
+ */
+struct ssdfs_sync_requests_counter {
+	atomic64_t count;
+	wait_queue_head_t wait_queue;
+};
+
+/*
+ * struct ssdfs_user_data_segs_list - list of segments with user data
+ * @lock: list's lock
+ * @list: list of segment objects (linked by ssdfs_segment_info::sync_list)
+ *
+ * The list keeps segment objects that have received user data
+ * since the last sync_fs. The list doesn't keep a reference on
+ * segment objects. The segment object is removed from the list
+ * by the destroy logic. Anybody who extracts a segment object from
+ * the list receives the reference on the object.
+ */
+struct ssdfs_user_data_segs_list {
+	spinlock_t lock;
+	struct list_head list;
+};
+
+/*
  * struct ssdfs_fs_info - in-core fs information
  * @log_pagesize: log2(page size)
  * @pagesize: page size in bytes
@@ -546,6 +579,8 @@ struct ssdfs_btree_nodes_list {
  * @finish_user_data_read_wq: wait queue for waiting the end of user data reads
  * @finish_user_data_flush_wq: wait queue for waiting the end of user data flush
  * @finish_commit_log_flush_wq: wait queue for waiting the end of commit logs
+ * @syncfs_segs: list of segments with user data for sync_fs
+ * @syncfs_reqs: counter of unfinished syncfs/fsync requests
  * @fs_mount_time: file system mount timestamp
  * @fs_mod_time: last write timestamp
  * @fs_mount_cno: mount checkpoint
@@ -659,13 +694,15 @@ struct ssdfs_fs_info {
 	u64 reserved_new_user_data_pages;
 	u64 updated_user_data_pages;
 	u64 read_user_data_requests;
-	u64 flushing_user_data_requests;
+	atomic64_t flushing_user_data_requests;
 	u64 max_user_data_flush_reqs;
 	u64 commit_log_requests;
 	wait_queue_head_t pending_wq;
 	wait_queue_head_t finish_user_data_read_wq;
 	wait_queue_head_t finish_user_data_flush_wq;
 	wait_queue_head_t finish_commit_log_flush_wq;
+	struct ssdfs_user_data_segs_list syncfs_segs;
+	struct ssdfs_sync_requests_counter syncfs_reqs;
 	u64 fs_mount_time;
 	u64 fs_mod_time;
 	u64 fs_mount_cno;
