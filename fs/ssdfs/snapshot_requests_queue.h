@@ -48,6 +48,14 @@ void ssdfs_snapshot_reqs_queue_remove_all(struct ssdfs_snapshot_reqs_queue *rq);
 struct ssdfs_snapshot_request *ssdfs_snapshot_request_alloc(void);
 void ssdfs_snapshot_request_free(struct ssdfs_snapshot_request *snr);
 
+/*
+ * Snapshot rule's window context cache API
+ */
+void ssdfs_zero_snap_rule_window_ctx_cache_ptr(void);
+int ssdfs_init_snap_rule_window_ctx_cache(void);
+void ssdfs_shrink_snap_rule_window_ctx_cache(void);
+void ssdfs_destroy_snap_rule_window_ctx_cache(void);
+
 int ssdfs_execute_create_snapshots(struct ssdfs_fs_info *fsi);
 int ssdfs_execute_list_snapshots_request(struct ssdfs_snapshot_subsystem *ptr,
 					 struct ssdfs_snapshot_request *snr);

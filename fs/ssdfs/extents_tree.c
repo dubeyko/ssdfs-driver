@@ -2840,7 +2840,7 @@ int ssdfs_extents_tree_find_inline_fork(struct ssdfs_extents_btree_info *tree,
 					struct ssdfs_btree_search *search)
 {
 	size_t fork_size = sizeof(struct ssdfs_raw_fork);
-	u64 forks_count;
+	s64 forks_count;
 	int i;
 	int err = 0;
 
@@ -2860,10 +2860,10 @@ int ssdfs_extents_tree_find_inline_fork(struct ssdfs_extents_btree_info *tree,
 
 	ssdfs_btree_search_free_result_buf(search);
 
-	forks_count = (u64)atomic64_read(&tree->forks_count);
+	forks_count = atomic64_read(&tree->forks_count);
 
 	if (forks_count < 0) {
-		SSDFS_ERR("invalid forks_count %llu\n",
+		SSDFS_ERR("invalid forks_count %lld\n",
 			  forks_count);
 		return -ERANGE;
 	} else if (forks_count == 0) {
@@ -2885,7 +2885,7 @@ int ssdfs_extents_tree_find_inline_fork(struct ssdfs_extents_btree_info *tree,
 
 		return -ENOENT;
 	} else if (forks_count > SSDFS_INLINE_FORKS_COUNT) {
-		SSDFS_ERR("invalid forks_count %llu\n",
+		SSDFS_ERR("invalid forks_count %lld\n",
 			  forks_count);
 		return -ERANGE;
 	}

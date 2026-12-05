@@ -2073,12 +2073,12 @@ ssdfs_btree_read_node(struct ssdfs_btree *tree,
 
 	SSDFS_DBG("tree %p, id %u, node_id %u, "
 		  "hash %llx, "
-		  "extent (seg %u, logical_blk %u, len %u)\n",
+		  "extent (seg %llu, logical_blk %u, len %u)\n",
 		tree,
 		search->node.id,
 		le32_to_cpu(search->node.found_index.node_id),
 		le64_to_cpu(search->node.found_index.index.hash),
-		le32_to_cpu(search->node.found_index.index.extent.seg_id),
+		le64_to_cpu(search->node.found_index.index.extent.seg_id),
 		le32_to_cpu(search->node.found_index.index.extent.logical_blk),
 		le32_to_cpu(search->node.found_index.index.extent.len));
 #endif /* CONFIG_SSDFS_DEBUG */
@@ -4085,6 +4085,449 @@ try_invalidate_extent:
 }
 
 /*
+ * ssdfs_btree_get_root_child() - get the only child of the root node
+ * @tree: btree object
+ * @root: root node
+ * @root_key: index key of the child in the root node [out]
+ * @child: pointer on the child node [out]
+ *
+ * This method extracts the first index of the root node and
+ * finds (or reads from the volume) the corresponding child node.
+ *
+ * RETURN:
+ * [success] - @child contains pointer on the initialized node.
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ * %-EAGAIN     - child node is not initialized yet.
+ */
+static
+int ssdfs_btree_get_root_child(struct ssdfs_btree *tree,
+				struct ssdfs_btree_node *root,
+				struct ssdfs_btree_index_key *root_key,
+				struct ssdfs_btree_node **child)
+{
+	struct ssdfs_btree_node *node = NULL;
+	u32 node_id;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree || !root || !root_key || !child);
+	BUG_ON(!rwsem_is_locked(&tree->lock));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	*child = NULL;
+
+	down_read(&root->full_lock);
+	err = __ssdfs_btree_root_node_extract_index(root,
+					SSDFS_ROOT_NODE_LEFT_LEAF_NODE,
+					root_key);
+	up_read(&root->full_lock);
+
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to extract root's index: err %d\n", err);
+		return err;
+	}
+
+	node_id = le32_to_cpu(root_key->node_id);
+
+	err = ssdfs_btree_radix_tree_find(tree, node_id, &node);
+	if (err == -ENOENT) {
+		node = __ssdfs_btree_read_node(tree, root, root_key,
+						root_key->node_type,
+						node_id);
+		if (IS_ERR_OR_NULL(node)) {
+			err = !node ? -ENOMEM : PTR_ERR(node);
+			SSDFS_ERR("fail to read node: "
+				  "node_id %u, err %d\n",
+				  node_id, err);
+			return err;
+		}
+	} else if (unlikely(err)) {
+		SSDFS_ERR("fail to find node: node_id %u, err %d\n",
+			  node_id, err);
+		return err;
+	} else if (!node) {
+		SSDFS_ERR("empty node pointer: node_id %u\n", node_id);
+		return -ERANGE;
+	}
+
+	switch (atomic_read(&node->state)) {
+	case SSDFS_BTREE_NODE_INITIALIZED:
+	case SSDFS_BTREE_NODE_DIRTY:
+		/* expected state */
+		break;
+
+	default:
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("node %u is not ready: state %#x\n",
+			  node_id, atomic_read(&node->state));
+#endif /* CONFIG_SSDFS_DEBUG */
+		return -EAGAIN;
+	}
+
+	*child = node;
+	return 0;
+}
+
+/*
+ * ssdfs_btree_extract_child_indexes() - extract indexes for the root node
+ * @tree: btree object
+ * @child: the only child of the root node
+ * @keys: array of extracted indexes [out]
+ * @count: number of extracted indexes [out]
+ *
+ * This method checks that all indexes of the @child can be stored
+ * in the root node instead of the index of the @child and extracts
+ * these indexes into @keys.
+ *
+ * RETURN:
+ * [success] - @keys contains indexes of the @child.
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ * %-ENOSPC     - indexes cannot be moved into the root node.
+ */
+static
+int ssdfs_btree_extract_child_indexes(struct ssdfs_btree *tree,
+				struct ssdfs_btree_node *child,
+				struct ssdfs_btree_index_key *keys,
+				u16 *count)
+{
+	struct ssdfs_btree_node_index_area area;
+	int child_height;
+	u16 i;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree || !child || !keys || !count);
+	BUG_ON(!rwsem_is_locked(&tree->lock));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	*count = 0;
+
+	/*
+	 * Hybrid node contains items and index on itself.
+	 * Only index node can be replaced by its indexes.
+	 */
+	if (atomic_read(&child->type) != SSDFS_BTREE_INDEX_NODE)
+		return -ENOSPC;
+
+	if (!is_ssdfs_btree_node_index_area_exist(child)) {
+		SSDFS_ERR("index node %u hasn't index area\n",
+			  child->node_id);
+		return -ERANGE;
+	}
+
+	child_height = atomic_read(&child->height);
+	if (child_height <= SSDFS_BTREE_LEAF_NODE_HEIGHT) {
+		SSDFS_ERR("invalid index node %u height %d\n",
+			  child->node_id, child_height);
+		return -ERANGE;
+	}
+
+	down_read(&child->full_lock);
+
+	down_read(&child->header_lock);
+	ssdfs_memcpy(&area,
+		     0, sizeof(struct ssdfs_btree_node_index_area),
+		     &child->index_area,
+		     0, sizeof(struct ssdfs_btree_node_index_area),
+		     sizeof(struct ssdfs_btree_node_index_area));
+	up_read(&child->header_lock);
+
+	if (area.index_count == 0) {
+		err = -ERANGE;
+		SSDFS_ERR("index node %u is empty\n",
+			  child->node_id);
+		goto finish_extract_indexes;
+	}
+
+	if (area.index_count > SSDFS_BTREE_ROOT_NODE_INDEX_COUNT) {
+		/* root node cannot store all indexes */
+		err = -ENOSPC;
+		goto finish_extract_indexes;
+	}
+
+	for (i = 0; i < area.index_count; i++) {
+		err = __ssdfs_btree_common_node_extract_index(child, &area,
+							      i, &keys[i]);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to extract index: "
+				  "node_id %u, position %u, err %d\n",
+				  child->node_id, i, err);
+			goto finish_extract_indexes;
+		}
+
+		if (le32_to_cpu(keys[i].node_id) == child->node_id ||
+		    keys[i].height != (child_height - 1)) {
+			err = -ERANGE;
+			SSDFS_ERR("invalid index: "
+				  "node_id %u, position %u, "
+				  "index's node_id %u, index's height %u\n",
+				  child->node_id, i,
+				  le32_to_cpu(keys[i].node_id),
+				  keys[i].height);
+			goto finish_extract_indexes;
+		}
+	}
+
+	*count = area.index_count;
+
+finish_extract_indexes:
+	up_read(&child->full_lock);
+
+	return err;
+}
+
+/*
+ * ssdfs_btree_replace_root_index() - replace index in the root node
+ * @root: root node
+ * @old_key: the only index of the root node
+ * @keys: array of new indexes
+ * @count: number of new indexes
+ *
+ * This method replaces the only index of the root node by @keys.
+ * The root node is restored in the case of failure.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_btree_replace_root_index(struct ssdfs_btree_node *root,
+				   struct ssdfs_btree_index_key *old_key,
+				   struct ssdfs_btree_index_key *keys,
+				   u16 count)
+{
+	u16 added;
+	int err, err2;
+
+	err = ssdfs_btree_node_delete_index(root,
+					le64_to_cpu(old_key->index.hash));
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to delete root's index: err %d\n", err);
+		return err;
+	}
+
+	for (added = 0; added < count; added++) {
+		err = ssdfs_btree_node_add_index(root, &keys[added]);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to add index into root: "
+				  "position %u, err %d\n",
+				  added, err);
+			goto restore_root_node;
+		}
+	}
+
+	return 0;
+
+restore_root_node:
+	while (added > 0) {
+		added--;
+		err2 = ssdfs_btree_node_delete_index(root,
+				le64_to_cpu(keys[added].index.hash));
+		if (unlikely(err2)) {
+			SSDFS_ERR("fail to delete index: err %d\n", err2);
+			return -ERANGE;
+		}
+	}
+
+	err2 = ssdfs_btree_node_add_index(root, old_key);
+	if (unlikely(err2)) {
+		SSDFS_ERR("fail to restore root's index: err %d\n", err2);
+		return -ERANGE;
+	}
+
+	return err;
+}
+
+/*
+ * ssdfs_btree_shrink_height() - decrease the tree's height
+ * @tree: btree object
+ *
+ * The first item's insertion into the empty tree creates a leaf node
+ * and increases the tree's height. Every time the root node has no
+ * space for a new index, its indexes are moved into a new index node
+ * and the tree's height is increased. This method makes the opposite
+ * transformation after the deletion of nodes. It removes the upper
+ * level of the tree one step at a time:
+ * (1) if the root node has no indexes, then the tree is empty and
+ *     it returns into the root-only state (the tree's height is 1,
+ *     the root node's height is 0) as the freshly created tree;
+ * (2) if the root node has the only index of the index node and
+ *     all indexes of this index node can be stored in the root node,
+ *     then the indexes are moved into the root node, the index node
+ *     is deleted, and the tree's height is decreased by one.
+ * Otherwise, the tree's height cannot be decreased.
+ *
+ * The heights of all other nodes are not changed because
+ * the height is calculated from the leaf level.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_btree_shrink_height(struct ssdfs_btree *tree)
+{
+	struct ssdfs_btree_node *root = NULL;
+	struct ssdfs_btree_node *child = NULL;
+	struct ssdfs_btree_index_key root_key;
+	struct ssdfs_btree_index_key keys[SSDFS_BTREE_ROOT_NODE_INDEX_COUNT];
+	int tree_height, root_height;
+	int max_steps;
+	int step;
+	u16 index_count;
+	u16 count;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree);
+	BUG_ON(!rwsem_is_locked(&tree->lock));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	err = ssdfs_btree_radix_tree_find(tree, SSDFS_BTREE_ROOT_NODE_ID,
+					  &root);
+	if (unlikely(err || !root)) {
+		SSDFS_ERR("fail to find root node: err %d\n", err);
+		return -ERANGE;
+	}
+
+	/*
+	 * Every iteration removes one level of the tree.
+	 * So, the number of iterations cannot be bigger
+	 * than the tree's height.
+	 */
+	max_steps = atomic_read(&tree->height);
+
+	for (step = 0; step < max_steps; step++) {
+		tree_height = atomic_read(&tree->height);
+		root_height = atomic_read(&root->height);
+
+		if (root_height != (tree_height - 1)) {
+			SSDFS_ERR("inconsistent heights: "
+				  "tree_height %d, root_height %d\n",
+				  tree_height, root_height);
+			return -ERANGE;
+		}
+
+		if (root_height <= SSDFS_BTREE_LEAF_NODE_HEIGHT) {
+			/* root-only tree */
+			return 0;
+		}
+
+		down_read(&root->header_lock);
+		index_count = root->index_area.index_count;
+		up_read(&root->header_lock);
+
+		if (index_count == 0) {
+#ifdef CONFIG_SSDFS_DEBUG
+			SSDFS_DBG("tree is empty: tree_height %d\n",
+				  tree_height);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+			atomic_set(&root->height,
+				   SSDFS_BTREE_LEAF_NODE_HEIGHT);
+			atomic_set(&tree->height,
+				   SSDFS_BTREE_LEAF_NODE_HEIGHT + 1);
+			set_ssdfs_btree_node_dirty(root);
+			return 0;
+		}
+
+		if (index_count > 1 ||
+		    root_height <= SSDFS_BTREE_PARENT2LEAF_HEIGHT) {
+			/* the root's level is necessary */
+			return 0;
+		}
+
+		err = ssdfs_btree_get_root_child(tree, root,
+						 &root_key, &child);
+		if (err == -EAGAIN) {
+			/* try to shrink the tree's height later */
+			return 0;
+		} else if (unlikely(err)) {
+			SSDFS_ERR("fail to get root's child: err %d\n", err);
+			return err;
+		}
+
+		if (atomic_read(&child->height) != (root_height - 1)) {
+			SSDFS_ERR("inconsistent heights: "
+				  "child %u height %d, root_height %d\n",
+				  child->node_id,
+				  atomic_read(&child->height),
+				  root_height);
+			return -ERANGE;
+		}
+
+		err = ssdfs_btree_extract_child_indexes(tree, child,
+							keys, &count);
+		if (err == -ENOSPC) {
+			/* root node cannot replace the child */
+			return 0;
+		} else if (unlikely(err)) {
+			SSDFS_ERR("fail to extract child's indexes: "
+				  "node_id %u, err %d\n",
+				  child->node_id, err);
+			return err;
+		}
+
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("move %u indexes from node %u into root: "
+			  "tree_height %d\n",
+			  count, child->node_id, tree_height);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		err = ssdfs_btree_replace_root_index(root, &root_key,
+						     keys, count);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to replace root's index: "
+				  "node_id %u, err %d\n",
+				  child->node_id, err);
+			return err;
+		}
+
+		atomic_dec(&root->height);
+		atomic_dec(&tree->height);
+		set_ssdfs_btree_node_dirty(root);
+
+		err = ssdfs_btree_update_parent_node_pointer(tree, root);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to update parent pointers: "
+				  "err %d\n", err);
+			return err;
+		}
+
+		set_ssdfs_btree_node_pre_deleted(child);
+
+		if (tree->btree_ops && tree->btree_ops->delete_node) {
+			err = tree->btree_ops->delete_node(child);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to delete node: "
+					  "node_id %u, err %d\n",
+					  child->node_id, err);
+				return err;
+			}
+		}
+
+		err = ssdfs_segment_invalidate_node(child);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to invalidate node: id %u, err %d\n",
+				  child->node_id, err);
+		}
+	}
+
+	SSDFS_ERR("tree's height is not stable: "
+		  "steps %d, tree_height %d\n",
+		  step, atomic_read(&tree->height));
+	return -ERANGE;
+}
+
+/*
  * ssdfs_btree_delete_index_in_parent_node() - delete index in parent node
  * @tree: btree object
  * @search: search object
@@ -4222,6 +4665,12 @@ int ssdfs_btree_delete_index_in_parent_node(struct ssdfs_btree *tree,
 			SSDFS_ERR("fail to invalidate node: id %u, err %d\n",
 				  node->node_id, err);
 		}
+	}
+
+	err = ssdfs_btree_shrink_height(tree);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to decrease tree's height: err %d\n", err);
+		goto finish_delete_index;
 	}
 
 	atomic_set(&tree->state, SSDFS_BTREE_DIRTY);
@@ -6461,6 +6910,12 @@ int ssdfs_btree_merge_parent_and_child_nodes(struct ssdfs_btree *tree,
 		}
 	}
 
+	err = ssdfs_btree_shrink_height(tree);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to decrease tree's height: err %d\n", err);
+		goto finish_merge_nodes;
+	}
+
 	atomic_set(&tree->state, SSDFS_BTREE_DIRTY);
 
 finish_merge_nodes:
@@ -6583,6 +7038,12 @@ int ssdfs_btree_merge_sibling_nodes(struct ssdfs_btree *tree,
 			SSDFS_ERR("fail to invalidate node: id %u, err %d\n",
 				  node->node_id, err);
 		}
+	}
+
+	err = ssdfs_btree_shrink_height(tree);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to decrease tree's height: err %d\n", err);
+		goto finish_merge_nodes;
 	}
 
 	atomic_set(&tree->state, SSDFS_BTREE_DIRTY);
@@ -7907,7 +8368,7 @@ int ssdfs_btree_synchronize_root_node(struct ssdfs_btree *tree,
 	height = atomic_read(&node->tree->height);
 	root->header.height = (u8)height;
 	items_count = node->index_area.index_count;
-	root->header.items_count = cpu_to_le16(items_count);
+	root->header.items_count = (u8)items_count;
 	root->header.flags = (u8)atomic_read(&node->flags);
 	root->header.type = (u8)atomic_read(&node->type);
 	ssdfs_memcpy(root->header.node_ids,

@@ -21,6 +21,15 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/pagemap.h>
+#include <linux/slab.h>
+#include <linux/folio_batch.h>
+
+#include "peb_mapping_queue.h"
+#include "peb_mapping_table_cache.h"
+#include "folio_vector.h"
+#include "ssdfs.h"
+#include "block_bitmap.h"
 
 /*
  * Table for determination presence of free block

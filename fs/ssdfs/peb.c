@@ -264,6 +264,87 @@ int ssdfs_create_dirty_peb_object(struct ssdfs_peb_info *pebi)
 }
 
 /*
+ * ssdfs_peb_prepare_blk_desc_compr_buffer() - prepare compression buffer
+ *                                            of block descriptors
+ * @pebi: pointer on PEB object
+ *
+ * The flush buffer of block descriptors is required only if the current
+ * log compresses the block descriptor table. The configuration of
+ * the offsets table can be changed by tunefs request while the PEB object
+ * is alive (remount from RO into RW state). This function is called
+ * at the PEB object's creation and at the creation of every new log.
+ * It allocates the buffer if compression is enabled for the log and
+ * the buffer is absent. It frees the buffer if compression is disabled
+ * for the log and the buffer keeps no data.
+ * The caller has to hold the current log's lock
+ * or to be the only user of the PEB object.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM     - fail to allocate memory.
+ */
+int ssdfs_peb_prepare_blk_desc_compr_buffer(struct ssdfs_peb_info *pebi)
+{
+	struct ssdfs_fs_info *fsi;
+	struct ssdfs_peb_temp_buffer *buf;
+	size_t blk_desc_size = sizeof(struct ssdfs_block_descriptor);
+	size_t buf_size;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebi || !pebi->pebc || !pebi->pebc->parent_si);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	buf = &pebi->current_log.area[SSDFS_LOG_BLK_DESC_AREA].
+					metadata.area.blk_desc.flush_buf;
+
+	if (!(pebi->current_log.blk2off_flags &
+				SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION)) {
+		if (!buf->ptr)
+			return 0;
+
+		if (buf->write_offset != 0) {
+			/*
+			 * Buffer keeps block descriptors.
+			 * Leave it untouched.
+			 */
+#ifdef CONFIG_SSDFS_DEBUG
+			SSDFS_DBG("flush buffer is not empty: "
+				  "write_offset %u\n",
+				  buf->write_offset);
+#endif /* CONFIG_SSDFS_DEBUG */
+			return 0;
+		}
+
+		ssdfs_peb_kfree(buf->ptr);
+		buf->ptr = NULL;
+		buf->write_offset = 0;
+		buf->granularity = 0;
+		buf->size = 0;
+		return 0;
+	}
+
+	if (buf->ptr)
+		return 0;
+
+	fsi = pebi->pebc->parent_si->fsi;
+	buf_size = ssdfs_peb_temp_buffer_default_size(fsi->pagesize);
+
+	buf->ptr = ssdfs_peb_kzalloc(buf_size, GFP_NOFS);
+	if (!buf->ptr) {
+		SSDFS_ERR("unable to allocate flush buffer\n");
+		return -ENOMEM;
+	}
+
+	buf->write_offset = 0;
+	buf->granularity = blk_desc_size;
+	buf->size = buf_size;
+
+	return 0;
+}
+
+/*
  * ssdfs_peb_current_log_prepare() - prepare current log object
  * @pebi: pointer on PEB object
  */
@@ -273,8 +354,6 @@ int ssdfs_peb_current_log_prepare(struct ssdfs_peb_info *pebi)
 	struct ssdfs_fs_info *fsi;
 	struct ssdfs_peb_area *area;
 	struct ssdfs_peb_temp_buffer *write_buf;
-	size_t blk_desc_size = sizeof(struct ssdfs_block_descriptor);
-	size_t buf_size;
 	u16 flags;
 	size_t bmap_bytes;
 	size_t bmap_folios;
@@ -289,7 +368,6 @@ int ssdfs_peb_current_log_prepare(struct ssdfs_peb_info *pebi)
 
 	fsi = pebi->pebc->parent_si->fsi;
 	flags = fsi->metadata_options.blk2off_tbl.flags;
-	buf_size = ssdfs_peb_temp_buffer_default_size(fsi->pagesize);
 
 	mutex_init(&pebi->current_log.lock);
 	atomic_set(&pebi->current_log.sequence_id, 0);
@@ -303,6 +381,9 @@ int ssdfs_peb_current_log_prepare(struct ssdfs_peb_info *pebi)
 	pebi->current_log.prev_log.blk_desc_bytes = U32_MAX;
 	pebi->current_log.last_log_time = U64_MAX;
 	pebi->current_log.last_log_cno = U64_MAX;
+	pebi->current_log.blk2off_flags = flags;
+	pebi->current_log.blk2off_compression =
+				fsi->metadata_options.blk2off_tbl.compression;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("free_data_blocks %u\n",
@@ -342,31 +423,17 @@ int ssdfs_peb_current_log_prepare(struct ssdfs_peb_info *pebi)
 
 		switch (i) {
 		case SSDFS_LOG_BLK_DESC_AREA:
-			write_buf = &area->metadata.area.blk_desc.flush_buf;
-
 			area->has_metadata = true;
 			area->write_offset = blk_table_size;
 			area->compressed_offset = blk_table_size;
 			area->frag_offset = blk_table_size;
 			area->metadata.reserved_offset = blk_table_size;
 
-			if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION) {
-				write_buf->ptr = ssdfs_peb_kzalloc(buf_size,
-								   GFP_KERNEL);
-				if (!write_buf->ptr) {
-					err = -ENOMEM;
-					SSDFS_ERR("unable to allocate\n");
-					goto fail_init_current_log;
-				}
-
-				write_buf->write_offset = 0;
-				write_buf->granularity = blk_desc_size;
-				write_buf->size = buf_size;
-			} else {
-				write_buf->ptr = NULL;
-				write_buf->write_offset = 0;
-				write_buf->granularity = 0;
-				write_buf->size = 0;
+			err = ssdfs_peb_prepare_blk_desc_compr_buffer(pebi);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to allocate flush buffer: "
+					  "err %d\n", err);
+				goto fail_init_current_log;
 			}
 			break;
 
@@ -548,7 +615,6 @@ int ssdfs_peb_object_create(struct ssdfs_peb_info *pebi,
 	struct ssdfs_fs_info *fsi;
 	int peb_type;
 	size_t buf_size;
-	u16 flags;
 	u32 pages_capacity;
 	int err;
 
@@ -587,7 +653,6 @@ int ssdfs_peb_object_create(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
 	fsi = pebc->parent_si->fsi;
-	flags = fsi->metadata_options.blk2off_tbl.flags;
 	buf_size = ssdfs_peb_temp_buffer_default_size(fsi->pagesize);
 
 	atomic_set(&pebi->state, SSDFS_PEB_OBJECT_UNKNOWN_STATE);
@@ -641,26 +706,27 @@ int ssdfs_peb_object_create(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_PEB_DEDUPLICATION */
 
 	init_rwsem(&pebi->read_buffer.lock);
-	if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION) {
-		pebi->read_buffer.blk_desc.ptr = ssdfs_peb_kzalloc(buf_size,
-								  GFP_KERNEL);
-		if (!pebi->read_buffer.blk_desc.ptr) {
-			err = -ENOMEM;
-			SSDFS_ERR("unable to allocate\n");
-			goto fail_conctruct_peb_obj;
-		}
 
-		pebi->read_buffer.blk_desc.buf_size = buf_size;
-
-		memset(&pebi->read_buffer.blk_desc.frag_desc,
-			0xFF, sizeof(struct ssdfs_compressed_fragment));
-	} else {
-		pebi->read_buffer.blk_desc.ptr = NULL;
-		pebi->read_buffer.blk_desc.buf_size = 0;
-
-		memset(&pebi->read_buffer.blk_desc.frag_desc,
-			0xFF, sizeof(struct ssdfs_compressed_fragment));
+	/*
+	 * The buffer is used for decompression of block descriptors
+	 * on read path. Logs could be compressed (or not) independently
+	 * from the current blk2off table configuration (for example,
+	 * compression could be changed by tune.ssdfs). The read path
+	 * detects the compression by on-disk flags. So, the buffer
+	 * has to be allocated in any case.
+	 */
+	pebi->read_buffer.blk_desc.ptr = ssdfs_peb_kzalloc(buf_size,
+							  GFP_KERNEL);
+	if (!pebi->read_buffer.blk_desc.ptr) {
+		err = -ENOMEM;
+		SSDFS_ERR("unable to allocate\n");
+		goto fail_conctruct_peb_obj;
 	}
+
+	pebi->read_buffer.blk_desc.buf_size = buf_size;
+
+	memset(&pebi->read_buffer.blk_desc.frag_desc,
+		0xFF, sizeof(struct ssdfs_compressed_fragment));
 
 	pebi->pebc = pebc;
 	pages_capacity = fsi->pagesize >> PAGE_SHIFT;

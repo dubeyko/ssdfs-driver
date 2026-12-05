@@ -32,6 +32,7 @@ struct ssdfs_snapshots_btree_queue {
  * @generic_tree: generic btree description
  * @snapshots_count: count of the snapshots in the whole tree
  * @deleted_snapshots: current number of snapshot delete operations
+ * @last_create_time: last timestamp given to a created snapshot
  * @requests: snapshot requests queue
  * @wait_queue: wait queue of snapshots tree's thread
  * @fsi: pointer on shared file system object
@@ -43,6 +44,7 @@ struct ssdfs_snapshots_btree_info {
 
 	atomic64_t snapshots_count;
 	atomic64_t deleted_snapshots;
+	atomic64_t last_create_time;
 
 	struct ssdfs_snapshots_btree_queue requests;
 	wait_queue_head_t wait_queue;
@@ -58,6 +60,15 @@ enum {
 	SSDFS_SNAPSHOTS_BTREE_DIRTY,
 	SSDFS_SNAPSHOTS_BTREE_CORRUPTED,
 	SSDFS_SNAPSHOTS_BTREE_STATE_MAX
+};
+
+/* State of timestamp range in the snapshots tree */
+enum ssdfs_snapshots_range_state {
+	SSDFS_SNAPSHOTS_RANGE_UNKNOWN_STATE,
+	SSDFS_SNAPSHOTS_RANGE_CHECK_FAILED,
+	SSDFS_SNAPSHOTS_RANGE_HAS_NO_SNAPSHOTS,
+	SSDFS_SNAPSHOTS_RANGE_HAS_SNAPSHOT,
+	SSDFS_SNAPSHOTS_RANGE_STATE_MAX
 };
 
 /*
@@ -170,6 +181,56 @@ bool is_item_peb2time_record(void *kaddr)
 	return le16_to_cpu(peb2time->magic) == SSDFS_PEB2TIME_RECORD_MAGIC;
 }
 
+/*
+ * The order of items in the snapshots btree
+ *
+ * The snapshots btree contains the snapshot and PEB2time set records.
+ * Every item has the sorting key:
+ * (1) snapshot - creation time of the snapshot;
+ * (2) PEB2time set - last log time of the last PEB in the set.
+ *
+ * The PEB2time set describes PEBs that keep the data of snapshots.
+ * The set's create_time is the creation time of the first PEB in
+ * the set. The rest PEBs of the set have the creation time bigger
+ * or equal to the first one. The pairs of the set are sorted by
+ * the last log time. As a result, the PEB2time set [create_time,
+ * last_log_time] is located after all snapshots that can contain
+ * the data of these PEBs and the next item has the sorting key
+ * bigger than the last log time of the set.
+ */
+
+/*
+ * ssdfs_get_peb2time_set_key() - sorting key of PEB2time set
+ * @set: PEB2time set
+ */
+static inline
+u64 ssdfs_get_peb2time_set_key(struct ssdfs_peb2time_set *set)
+{
+	u8 pairs_count = set->pairs_count;
+
+	if (pairs_count == 0 || pairs_count > SSDFS_PEB2TIME_ARRAY_CAPACITY)
+		return le64_to_cpu(set->create_time);
+
+	return le64_to_cpu(set->array[pairs_count - 1].last_log_time);
+}
+
+/*
+ * ssdfs_get_snapshot_item_key() - sorting key of snapshots btree's item
+ * @kaddr: pointer on snapshot or PEB2time set
+ */
+static inline
+u64 ssdfs_get_snapshot_item_key(void *kaddr)
+{
+	if (is_item_snapshot(kaddr)) {
+		struct ssdfs_snapshot *snapshot = kaddr;
+
+		return le64_to_cpu(snapshot->create_time);
+	} else if (is_item_peb2time_record(kaddr))
+		return ssdfs_get_peb2time_set_key(kaddr);
+
+	return U64_MAX;
+}
+
 static inline
 bool is_peb2time_record_requested(struct ssdfs_btree_search *search)
 {
@@ -196,6 +257,11 @@ int ssdfs_snapshots_btree_find_range(struct ssdfs_snapshots_btree_info *tree,
 int ssdfs_snapshots_btree_check_range(struct ssdfs_snapshots_btree_info *tree,
 				      struct ssdfs_timestamp_range *range,
 				      struct ssdfs_btree_search *search);
+enum ssdfs_snapshots_range_state
+ssdfs_snapshots_btree_has_snapshot(struct ssdfs_snapshots_btree_info *tree,
+				   struct ssdfs_timestamp_range *range);
+int ssdfs_snapshots_btree_queue_add_peb2time(struct ssdfs_snapshots_btree_info *tree,
+					     struct ssdfs_peb_timestamps *peb2time);
 int ssdfs_snapshots_btree_add(struct ssdfs_snapshots_btree_info *tree,
 			     struct ssdfs_snapshot_request *snr,
 			     struct ssdfs_btree_search *search);
@@ -208,8 +274,9 @@ int ssdfs_snapshots_btree_change(struct ssdfs_snapshots_btree_info *tree,
 int ssdfs_snapshots_btree_delete(struct ssdfs_snapshots_btree_info *tree,
 				 struct ssdfs_snapshot_request *snr,
 				 struct ssdfs_btree_search *search);
-int ssdfs_snapshots_btree_delete_peb2time(struct ssdfs_snapshots_btree_info *,
+int ssdfs_snapshots_btree_delete_peb2time(struct ssdfs_snapshots_btree_info *tree,
 					  struct ssdfs_peb_timestamps *peb2time,
+					  u64 set_key,
 					  struct ssdfs_btree_search *search);
 int ssdfs_snapshots_btree_delete_all(struct ssdfs_snapshots_btree_info *tree);
 

@@ -15,97 +15,14 @@
 #ifndef _SSDFS_SNAPSHOT_H
 #define _SSDFS_SNAPSHOT_H
 
-/*
- * struct ssdfs_time_range - time range definition
- * @minute: minute of the time range
- * @hour: hour of the time range
- * @day: day of the time range
- * @month: month of the time range
- * @year: year of the time range
- */
-struct ssdfs_time_range {
-	u32 minute;
-	u32 hour;
-	u32 day;
-	u32 month;
-	u32 year;
-};
-
-#define SSDFS_ANY_MINUTE			U32_MAX
-#define SSDFS_ANY_HOUR				U32_MAX
-#define SSDFS_ANY_DAY				U32_MAX
-#define SSDFS_ANY_MONTH				U32_MAX
-#define SSDFS_ANY_YEAR				U32_MAX
+#include <linux/ssdfs_ioctl.h>
 
 /*
- * struct ssdfs_snapshot_details - snapshot details
- * @create_time: snapshot's timestamp
- * @cno: snapshot's checkpoint
- * @mode: snapshot mode (READ-ONLY|READ-WRITE)
- * @expiration: snapshot expiration time (WEEK|MONTH|YEAR|NEVER)
- * @ino: target/root object's inode ID
- * @uuid: snapshot's UUID
+ * The snapshot IOCTL structures (struct ssdfs_time_range,
+ * struct ssdfs_snapshot_info, struct ssdfs_snapshot_details,
+ * struct ssdfs_snapshot_rule_details) are declared
+ * in <linux/ssdfs_ioctl.h>.
  */
-struct ssdfs_snapshot_details {
-	u64 create_time;
-	u64 cno;
-	u32 mode;
-	u32 expiration;
-	u64 ino;
-	u8 uuid[SSDFS_UUID_SIZE];
-};
-
-/*
- * struct ssdfs_snapshot_rule_details - snapshot rule details
- * @mode: snapshot mode (READ-ONLY|READ-WRITE)
- * @type: snapshot type (PERIODIC|ONE-TIME)
- * @expiration: snapshot expiration time (WEEK|MONTH|YEAR|NEVER)
- * @frequency: taking snapshot frequency (FSYNC|HOUR|DAY|WEEK)
- * @snapshots_threshold: max number of simultaneously available snapshots
- * @snapshots_number: currently created number of snapshots
- * @last_snapshot_cno: checkpoint of last snapshot
- * @ino: target/root object's inode ID
- * @uuid: snapshot's UUID
- */
-struct ssdfs_snapshot_rule_details {
-	u32 mode;
-	u32 type;
-	u32 expiration;
-	u32 frequency;
-	u32 snapshots_threshold;
-	u32 snapshots_number;
-	u64 last_snapshot_cno;
-	u64 ino;
-	u8 uuid[SSDFS_UUID_SIZE];
-};
-
-/*
- * struct ssdfs_snapshot_info - snapshot details
- * @name: snapshot name
- * @uuid: snapshot UUID
- * @mode: snapshot mode (READ-ONLY|READ-WRITE)
- * @type: snapshot type (PERIODIC|ONE-TIME)
- * @expiration: snapshot expiration time (WEEK|MONTH|YEAR|NEVER)
- * @frequency: taking snapshot frequency (FSYNC|HOUR|DAY|WEEK)
- * @snapshots_threshold: max number of simultaneously available snapshots
- * @time_range: time range to select/modify/delete snapshots
- * @buf: buffer to share the snapshot details
- * @buf_size: size of buffer in bytes
- */
-struct ssdfs_snapshot_info {
-	char name[SSDFS_MAX_NAME_LEN + 1];
-	u8 uuid[SSDFS_UUID_SIZE];
-
-	int mode;
-	int type;
-	int expiration;
-	int frequency;
-	u32 snapshots_threshold;
-	struct ssdfs_time_range time_range;
-
-	char __user *buf;
-	u64 buf_size;
-};
 
 /* Requested operation */
 enum {
@@ -117,6 +34,7 @@ enum {
 	SSDFS_REMOVE_RANGE,
 	SSDFS_SHOW_SNAPSHOT_DETAILS,
 	SSDFS_LIST_SNAPSHOT_RULES,
+	SSDFS_ADD_PEB2TIME,
 	SSDFS_OPERATION_TYPE_MAX
 };
 
@@ -125,13 +43,31 @@ enum {
  * @list: snapshot requests queue list
  * @operation: requested operation
  * @ino: inode ID of object under snapshot
- * @info: snapshot request's info
+ * @create_time: resolved snapshot's creation time (U64_MAX if unknown)
+ * @snapshot_flags: flags of the created snapshot (SSDFS_SNAPSHOT_CREATED_BY_RULE)
+ * @info: snapshot request's info (all operations except SSDFS_ADD_PEB2TIME)
+ * @peb2time: PEB2time pair's details (SSDFS_ADD_PEB2TIME only)
+ * @peb2time.peb_id: PEB ID of PEB2time pair
+ * @peb2time.last_log_time: last log time of PEB2time pair
+ *
+ * The (@create_time, @ino) pair is the key of snapshot in the tree.
+ * The @create_time is resolved from the requested UUID before
+ * modify or remove operation. The SSDFS_ADD_PEB2TIME request uses
+ * @create_time as PEB's creation time.
  */
 struct ssdfs_snapshot_request {
 	struct list_head list;
 	int operation;
 	u64 ino;
-	struct ssdfs_snapshot_info info;
+	u64 create_time;
+	u8 snapshot_flags;
+	union {
+		struct ssdfs_snapshot_info info;
+		struct {
+			u64 peb_id;
+			u64 last_log_time;
+		} peb2time;
+	};
 };
 
 /*
@@ -168,10 +104,6 @@ struct ssdfs_snapshot_id {
 
 #define SSDFS_UNKNOWN_TIMESTAMP		(0)
 
-#define SSDFS_SNAP_DETAILS(ptr) \
-	((struct ssdfs_snapshot_details *)(ptr))
-#define SSDFS_SNAP_RULE_DETAILS(ptr) \
-	((struct ssdfs_snapshot_rule_details *)(ptr))
 
 struct ssdfs_snapshot_subsystem;
 struct ssdfs_fs_info;
@@ -279,5 +211,10 @@ int ssdfs_snapshot_subsystem_destroy(struct ssdfs_fs_info *fsi);
 int ssdfs_convert_time2timestamp_range(struct ssdfs_fs_info *fsi,
 					struct ssdfs_time_range *range1,
 					struct ssdfs_timestamp_range *range2);
+
+/* snapshot_requests_queue.c */
+int ssdfs_snapshot_rule_rotate(struct ssdfs_fs_info *fsi,
+				struct ssdfs_snapshot_rule_info *rule,
+				u32 window);
 
 #endif /* _SSDFS_SNAPSHOT_H */

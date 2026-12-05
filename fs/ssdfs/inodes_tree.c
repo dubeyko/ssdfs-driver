@@ -545,6 +545,11 @@ int ssdfs_inodes_btree_change(struct ssdfs_inodes_btree_info *tree,
 	return 0;
 }
 
+static
+int __ssdfs_inodes_btree_allocate(struct ssdfs_inodes_btree_info *tree,
+				  u64 *ino,
+				  struct ssdfs_btree_search *search);
+
 /*
  * ssdfs_create_generic_inodes_btree() - convert inline b-tree into generic one
  * @ptr: pointer on inodes b-tree object
@@ -619,7 +624,7 @@ int ssdfs_create_generic_inodes_btree(struct ssdfs_inodes_btree_info *ptr)
 		search->request.end.hash = ino;
 		search->request.count = 1;
 
-		err = ssdfs_inodes_btree_allocate(ptr, &ino, search);
+		err = __ssdfs_inodes_btree_allocate(ptr, &ino, search);
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to allocate an inode: err %d\n",
 				  err);
@@ -739,6 +744,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 
 	fsi->inodes_tree = ptr;
 	ptr->fsi = fsi;
+	atomic_set(&ptr->state, SSDFS_INODES_BTREE_UNKNOWN_STATE);
 
 	err = ssdfs_btree_create(fsi,
 				 SSDFS_INODES_BTREE_INO,
@@ -795,7 +801,15 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 
 	ssdfs_free_inodes_queue_init(&ptr->free_inodes_queue);
 
-	if (is_tree_inline) {
+	if (is_tree_inline && sb_rdonly(fsi->sb)) {
+		/*
+		 * Conversion of inline btree requires write operations.
+		 * Defer it until remount in RW mode.
+		 */
+		atomic_set(&ptr->state,
+			   SSDFS_INODES_BTREE_CREATION_DEFERRED);
+		SSDFS_DBG("RO mount: inline inodes btree is kept\n");
+	} else if (is_tree_inline) {
 		err = ssdfs_create_generic_inodes_btree(ptr);
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to convert inline b-tree: "
@@ -803,12 +817,17 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 			goto fail_create_inodes_tree;
 		}
 
+		atomic_set(&ptr->state, SSDFS_INODES_BTREE_CREATED);
+
 		spin_lock(&fsi->volume_state_lock);
 		vs_flags = fsi->fs_flags;
 		vs_flags &= ~SSDFS_HAS_INLINE_INODES_TREE;
 		fsi->fs_flags = vs_flags;
 		spin_unlock(&fsi->volume_state_lock);
 	} else {
+		/* generic btree has been read from the volume */
+		atomic_set(&ptr->state, SSDFS_INODES_BTREE_CREATED);
+
 		search = ssdfs_btree_search_alloc();
 		if (!search) {
 			err = -ENOMEM;
@@ -822,7 +841,14 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 		ssdfs_btree_search_free(search);
 
 		if (err == -ENODATA) {
-			if (ptr->upper_allocated_ino == SSDFS_ROOT_INO) {
+			if (ptr->upper_allocated_ino == SSDFS_ROOT_INO &&
+			    sb_rdonly(fsi->sb)) {
+				/* empty inodes b-tree: defer re-creation */
+				err = 0;
+				atomic_set(&ptr->state,
+					SSDFS_INODES_BTREE_CREATION_DEFERRED);
+				SSDFS_DBG("RO mount: empty inodes btree\n");
+			} else if (ptr->upper_allocated_ino == SSDFS_ROOT_INO) {
 				/* empty inodes b-tree */
 				err = ssdfs_create_generic_inodes_btree(ptr);
 				if (unlikely(err)) {
@@ -1021,6 +1047,62 @@ bool need_initialize_inodes_btree_search(u64 ino,
 }
 
 /*
+ * ssdfs_inodes_btree_find_root_folder() - find root folder's inode
+ * @tree: pointer on inodes btree object
+ * @ino: inode ID number
+ * @search: pointer on search request object
+ *
+ * The creation of generic btree is deferred until remount in RW mode
+ * (RO mount of fresh volume with inline inodes btree or RO mount
+ * of volume with empty inodes btree) or the creation has failed.
+ * Only root folder's inode exists in such state. The copy of root folder's inode is taken
+ * from the volume state.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENODATA    - inode doesn't exist.
+ * %-ENOMEM     - unable to allocate memory.
+ */
+static
+int ssdfs_inodes_btree_find_root_folder(struct ssdfs_inodes_btree_info *tree,
+					u64 ino,
+					struct ssdfs_btree_search *search)
+{
+	size_t raw_inode_size = sizeof(struct ssdfs_inode);
+	int err;
+
+	if (ino != SSDFS_ROOT_INO) {
+		search->result.state = SSDFS_BTREE_SEARCH_EMPTY_RESULT;
+		search->result.err = -ENODATA;
+		return -ENODATA;
+	}
+
+	ssdfs_btree_search_free_result_buf(search);
+
+	err = ssdfs_btree_search_alloc_result_buf(search, raw_inode_size);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to allocate result buffer: err %d\n", err);
+		return err;
+	}
+
+	spin_lock(&tree->lock);
+	ssdfs_memcpy(search->result.raw_buf.place.ptr,
+		     0, search->result.raw_buf.size,
+		     &tree->root_folder, 0, raw_inode_size,
+		     raw_inode_size);
+	spin_unlock(&tree->lock);
+
+	search->result.raw_buf.item_size = raw_inode_size;
+	search->result.raw_buf.items_count = 1;
+	search->result.state = SSDFS_BTREE_SEARCH_VALID_ITEM;
+	search->result.err = 0;
+
+	return 0;
+}
+
+/*
  * ssdfs_inodes_btree_find() - find raw inode
  * @tree: pointer on inodes btree object
  * @ino: inode ID value
@@ -1039,6 +1121,7 @@ int ssdfs_inodes_btree_find(struct ssdfs_inodes_btree_info *tree,
 			    u64 ino,
 			    struct ssdfs_btree_search *search)
 {
+	int state;
 	int err;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1061,11 +1144,116 @@ int ssdfs_inodes_btree_find(struct ssdfs_inodes_btree_info *tree,
 		search->request.count = 1;
 	}
 
+	state = atomic_read_acquire(&tree->state);
+
 	down_read(&tree->tree_lock);
-	err = ssdfs_btree_find_item(&tree->generic_tree, search);
+
+	switch (state) {
+	case SSDFS_INODES_BTREE_CREATION_DEFERRED:
+	case SSDFS_INODES_BTREE_CREATION_FAILED:
+		err = ssdfs_inodes_btree_find_root_folder(tree, ino, search);
+		break;
+
+	case SSDFS_INODES_BTREE_CREATED:
+		err = ssdfs_btree_find_item(&tree->generic_tree, search);
+		break;
+
+	default:
+		err = -ERANGE;
+		SSDFS_ERR("invalid inodes tree state %#x\n", state);
+		break;
+	}
+
 	up_read(&tree->tree_lock);
 
 	return err;
+}
+
+/*
+ * ssdfs_inodes_btree_finish_deferred_creation() - create deferred btree
+ * @fsi: pointer on shared file system object
+ *
+ * The generic inodes btree creation could be deferred during
+ * RO mount of fresh volume. This method creates the btree
+ * when the file system is remounted in RW mode.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM     - unable to allocate memory.
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_inodes_btree_finish_deferred_creation(struct ssdfs_fs_info *fsi)
+{
+	struct ssdfs_inodes_btree_info *tree;
+	u32 vs_flags;
+	int err;
+
+	BUG_ON(!fsi);
+
+	tree = fsi->inodes_tree;
+	if (!tree)
+		return 0;
+
+	switch (atomic_read(&tree->state)) {
+	case SSDFS_INODES_BTREE_CREATION_DEFERRED:
+		/* create generic btree */
+		break;
+
+	case SSDFS_INODES_BTREE_CREATED:
+		/* generic btree exists already */
+		return 0;
+
+	case SSDFS_INODES_BTREE_CREATION_FAILED:
+		SSDFS_ERR("inodes btree is partially created: "
+			  "please, unmount and mount the volume again\n");
+		return -EIO;
+
+	default:
+		SSDFS_ERR("invalid inodes tree state %#x\n",
+			  atomic_read(&tree->state));
+		return -ERANGE;
+	}
+
+	/*
+	 * The method is called during remount (serialized by
+	 * sb->s_umount). The tree's lock cannot be held here because
+	 * ssdfs_create_generic_inodes_btree() calls
+	 * __ssdfs_inodes_btree_allocate() that takes the lock for write.
+	 * Lookups use the root folder's inode from the volume state
+	 * until the state is switched into CREATED one.
+	 */
+	err = ssdfs_create_generic_inodes_btree(tree);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to create inodes btree: err %d\n", err);
+
+		/*
+		 * The generic btree could be partially created.
+		 * The creation cannot be repeated on such btree.
+		 * The volume returns into RO state and dirty metadata
+		 * of partially created btree will be never flushed.
+		 * It needs to discard it during unmount.
+		 * Readers never access the generic btree in this state.
+		 * So, no ordering is required.
+		 */
+		atomic_set(&tree->state, SSDFS_INODES_BTREE_CREATION_FAILED);
+
+		set_bit(SSDFS_FLAGS_DISCARD_DIRTY_METADATA_BIT,
+			&fsi->global_fs_flags);
+
+		return err;
+	}
+
+	atomic_set_release(&tree->state, SSDFS_INODES_BTREE_CREATED);
+
+	spin_lock(&fsi->volume_state_lock);
+	vs_flags = fsi->fs_flags;
+	vs_flags &= ~SSDFS_HAS_INLINE_INODES_TREE;
+	fsi->fs_flags = vs_flags;
+	spin_unlock(&fsi->volume_state_lock);
+
+	return 0;
 }
 
 /*
@@ -1245,13 +1433,15 @@ int ssdfs_check_btree_node_availability(struct ssdfs_inodes_btree_info *tree,
 }
 
 /*
- * ssdfs_inodes_btree_allocate() - allocate a new raw inode
+ * __ssdfs_inodes_btree_allocate() - allocate a new raw inode
  * @tree: pointer on inodes btree object
  * @ino: pointer on inode ID value [out]
  * @search: pointer on search request object
  *
  * This method tries to allocate a new raw inode into
  * the inodes btree. The @ino contains inode ID number.
+ * The state of inodes btree is not checked. It is used
+ * by the creation of generic btree directly.
  *
  * RETURN:
  * [success]
@@ -1261,9 +1451,10 @@ int ssdfs_check_btree_node_availability(struct ssdfs_inodes_btree_info *tree,
  * %-ENOMEM     - unable to allocate memory.
  * %-ERANGE     - internal error.
  */
-int ssdfs_inodes_btree_allocate(struct ssdfs_inodes_btree_info *tree,
-				u64 *ino,
-				struct ssdfs_btree_search *search)
+static
+int __ssdfs_inodes_btree_allocate(struct ssdfs_inodes_btree_info *tree,
+				  u64 *ino,
+				  struct ssdfs_btree_search *search)
 {
 	struct ssdfs_free_inode_range_queue *queue;
 	struct ssdfs_inodes_btree_range *range = NULL;
@@ -1439,6 +1630,64 @@ finish_inode_allocation:
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
 	return err;
+}
+
+/*
+ * ssdfs_inodes_btree_allocate() - allocate a new raw inode
+ * @tree: pointer on inodes btree object
+ * @ino: pointer on inode ID value [out]
+ * @search: pointer on search request object
+ *
+ * This method tries to allocate a new raw inode into
+ * the inodes btree. The @ino contains inode ID number.
+ * The allocation is possible only if the generic btree
+ * has been created. The remount in RW mode clears
+ * the read-only flag of superblock before the creation
+ * of deferred generic btree. As a result, a new inode
+ * could be requested during the creation.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-ENOMEM     - unable to allocate memory.
+ * %-EROFS      - generic btree hasn't been created.
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_inodes_btree_allocate(struct ssdfs_inodes_btree_info *tree,
+				u64 *ino,
+				struct ssdfs_btree_search *search)
+{
+	int state;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree || !ino || !search);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	*ino = ULONG_MAX;
+
+	state = atomic_read_acquire(&tree->state);
+
+	switch (state) {
+	case SSDFS_INODES_BTREE_CREATED:
+		/* expected state */
+		break;
+
+	case SSDFS_INODES_BTREE_CREATION_DEFERRED:
+	case SSDFS_INODES_BTREE_CREATION_FAILED:
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("generic btree hasn't been created: "
+			  "state %#x\n", state);
+#endif /* CONFIG_SSDFS_DEBUG */
+		return -EROFS;
+
+	default:
+		SSDFS_ERR("invalid inodes tree state %#x\n", state);
+		return -ERANGE;
+	}
+
+	return __ssdfs_inodes_btree_allocate(tree, ino, search);
 }
 
 /*
@@ -6546,10 +6795,12 @@ void ssdfs_debug_inodes_btree_object(struct ssdfs_inodes_btree_info *tree)
 
 	BUG_ON(!tree);
 
-	SSDFS_DBG("INODES TREE: is_locked %d, upper_allocated_ino %llu, "
+	SSDFS_DBG("INODES TREE: state %#x, is_locked %d, "
+		  "upper_allocated_ino %llu, "
 		  "allocated_inodes %llu, free_inodes %llu, "
 		  "inodes_capacity %llu, leaf_nodes %u, "
 		  "nodes_count %u\n",
+		  atomic_read(&tree->state),
 		  spin_is_locked(&tree->lock),
 		  tree->upper_allocated_ino,
 		  tree->allocated_inodes,

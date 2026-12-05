@@ -545,8 +545,11 @@ u64 ssdfs_zns_zone_write_pointer(struct super_block *sb, loff_t offset)
  * @folio: memory folio
  * @zone_start: first sector of zone
  * @offset: offset in bytes from partition's begin
- * @op: direction of I/O
  * @op_flags: request op flags
+ *
+ * The folio is written by REQ_OP_ZONE_APPEND operation into
+ * sequential zone (on @zone_start) and by REQ_OP_WRITE operation
+ * into conventional zone (on @offset).
  *
  * This is the entry point that actually builds and submits a bio
  * against @sb->s_bdev. A KUnit test can redirect the whole function
@@ -560,8 +563,9 @@ int ssdfs_zns_sync_folio_request(struct super_block *sb,
 				 struct folio *folio,
 				 sector_t zone_start,
 				 loff_t offset,
-				 unsigned int op, int op_flags)
+				 blk_opf_t op_flags)
 {
+	blk_opf_t op;
 	struct bio *bio;
 	sector_t sector;
 #ifdef CONFIG_SSDFS_DEBUG
@@ -573,14 +577,14 @@ int ssdfs_zns_sync_folio_request(struct super_block *sb,
 
 	KUNIT_STATIC_STUB_REDIRECT(ssdfs_zns_sync_folio_request,
 				   sb, folio, zone_start, offset,
-				   op, op_flags);
+				   op_flags);
 
 	if (ssdfs_zns_is_sequential_zone(sb, offset)) {
 		op = REQ_OP_ZONE_APPEND | REQ_IDLE;
 		sector = zone_start;
 	} else {
 		/* conventional zone: regular write on requested offset */
-		op |= REQ_IDLE;
+		op = REQ_OP_WRITE | REQ_IDLE;
 		sector = offset >> SECTOR_SHIFT;
 	}
 
@@ -655,8 +659,11 @@ EXPORT_SYMBOL_IF_KUNIT(ssdfs_zns_sync_folio_request);
  * @batch: folio batch
  * @zone_start: first sector of zone
  * @offset: offset in bytes from partition's begin
- * @op: direction of I/O
  * @op_flags: request op flags
+ *
+ * The folio batch is written by REQ_OP_ZONE_APPEND operation into
+ * sequential zone (on @zone_start) and by REQ_OP_WRITE operation
+ * into conventional zone (on @offset).
  *
  * See ssdfs_zns_sync_folio_request() for why this is redirectable.
  */
@@ -665,8 +672,9 @@ int ssdfs_zns_sync_batch_request(struct super_block *sb,
 				 struct folio_batch *batch,
 				 sector_t zone_start,
 				 loff_t offset,
-				 unsigned int op, int op_flags)
+				 blk_opf_t op_flags)
 {
+	blk_opf_t op;
 	struct bio *bio;
 	sector_t sector;
 	int i;
@@ -679,14 +687,14 @@ int ssdfs_zns_sync_batch_request(struct super_block *sb,
 
 	KUNIT_STATIC_STUB_REDIRECT(ssdfs_zns_sync_batch_request,
 				   sb, batch, zone_start, offset,
-				   op, op_flags);
+				   op_flags);
 
 	if (ssdfs_zns_is_sequential_zone(sb, offset)) {
 		op = REQ_OP_ZONE_APPEND | REQ_IDLE;
 		sector = zone_start;
 	} else {
 		/* conventional zone: regular write on requested offset */
-		op |= REQ_IDLE;
+		op = REQ_OP_WRITE | REQ_IDLE;
 		sector = offset >> SECTOR_SHIFT;
 	}
 
@@ -1158,6 +1166,12 @@ int ssdfs_zns_write_block(struct super_block *sb, loff_t offset,
 
 	if (sb->s_flags & SB_RDONLY) {
 		SSDFS_WARN("unable to write on RO file system\n");
+		/*
+		 * The caller's reference is consumed in any case
+		 * (as on success or I/O error path).
+		 */
+		if (folio)
+			ssdfs_folio_put(folio);
 		return -EROFS;
 	}
 
@@ -1177,7 +1191,7 @@ int ssdfs_zns_write_block(struct super_block *sb, loff_t offset,
 	zone_start = ssdfs_zns_calc_zone_start(offset, fsi->erasesize);
 
 	err = ssdfs_zns_sync_folio_request(sb, folio, zone_start, offset,
-					   REQ_OP_WRITE, REQ_SYNC);
+					   REQ_SYNC);
 	if (err) {
 		SSDFS_ERR("failed to write (err %d): offset %llu\n",
 			  err, (unsigned long long)offset);
@@ -1292,7 +1306,7 @@ int ssdfs_zns_write_blocks(struct super_block *sb, loff_t offset,
 	zone_start = ssdfs_zns_calc_zone_start(offset, fsi->erasesize);
 
 	err = ssdfs_zns_sync_batch_request(sb, batch, zone_start, offset,
-					   REQ_OP_WRITE, REQ_SYNC);
+					   REQ_SYNC);
 
 	for (i = 0; i < folio_batch_count(batch); i++) {
 		folio = batch->folios[i];

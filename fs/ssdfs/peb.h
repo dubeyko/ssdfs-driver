@@ -169,7 +169,14 @@ struct ssdfs_peb_prev_log {
  * @last_log_cno: last log checkpoint
  * @bmap_snapshot: snapshot of block bitmap
  * @blk2off_tbl: blk2off table descriptor
+ * @blk2off_flags: offsets table's flags of the log
+ * @blk2off_compression: offsets table's compression type of the log
  * @area: log's areas (main, diff updates, journal)
+ *
+ * The offsets table's flags and compression type are snapshotted
+ * at the log creation. The configuration can be changed by tunefs
+ * request (remount from RO into RW state) while a log is open.
+ * The whole log has to be built with the same configuration.
  */
 struct ssdfs_peb_log {
 	struct mutex lock;
@@ -184,6 +191,8 @@ struct ssdfs_peb_log {
 	u64 last_log_cno;
 	struct ssdfs_folio_vector bmap_snapshot;
 	struct ssdfs_blk2off_table_area blk2off_tbl;
+	u16 blk2off_flags;
+	u8 blk2off_compression;
 	struct ssdfs_peb_area area[SSDFS_LOG_AREA_MAX];
 };
 
@@ -513,6 +522,7 @@ int ssdfs_peb_object_create(struct ssdfs_peb_info *pebi,
 			    u64 peb_id, int peb_state,
 			    u8 peb_migration_id);
 int ssdfs_peb_object_destroy(struct ssdfs_peb_info *pebi);
+int ssdfs_peb_prepare_blk_desc_compr_buffer(struct ssdfs_peb_info *pebi);
 void ssdfs_peb_current_log_init(struct ssdfs_peb_info *pebi,
 				u32 free_blocks,
 				u32 start_block,

@@ -48,9 +48,6 @@ int ssdfs_snapshot_subsystem_init(struct ssdfs_fs_info *fsi)
 	SSDFS_DBG("fsi %p\n", fsi);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	ssdfs_snapshot_reqs_queue_init(&fsi->snapshots.reqs_queue);
-	ssdfs_snapshot_rules_list_init(&fsi->snapshots.rules_list);
-
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
 	SSDFS_ERR("create snapshots tree started...\n");
 #else

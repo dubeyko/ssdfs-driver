@@ -141,7 +141,7 @@ static int ssdfs_bdev_close_zone(struct super_block *sb, loff_t offset)
  */
 struct bio *ssdfs_bdev_bio_alloc(struct block_device *bdev,
 				 unsigned int nr_iovecs,
-				 unsigned int op,
+				 blk_opf_t op,
 				 gfp_t gfp_mask)
 {
 	struct bio *bio;
@@ -249,8 +249,8 @@ VISIBLE_IF_KUNIT
 int ssdfs_bdev_sync_folio_request(struct super_block *sb,
 				  struct folio *folio,
 				  loff_t offset,
-				  unsigned int op,
-				  int op_flags,
+				  blk_opf_t op,
+				  blk_opf_t op_flags,
 				  u8 write_stream)
 {
 	struct bio *bio;
@@ -324,8 +324,8 @@ VISIBLE_IF_KUNIT
 int ssdfs_bdev_sync_batch_request(struct super_block *sb,
 				  struct folio_batch *batch,
 				  loff_t offset,
-				  unsigned int op,
-				  int op_flags,
+				  blk_opf_t op,
+				  blk_opf_t op_flags,
 				  u8 write_stream)
 {
 	struct bio *bio;
@@ -857,6 +857,12 @@ int ssdfs_bdev_write_block(struct super_block *sb, loff_t offset,
 
 	if (sb->s_flags & SB_RDONLY) {
 		SSDFS_WARN("unable to write on RO file system\n");
+		/*
+		 * The caller's reference is consumed in any case
+		 * (as on success or I/O error path).
+		 */
+		if (folio)
+			ssdfs_folio_put(folio);
 		return -EROFS;
 	}
 

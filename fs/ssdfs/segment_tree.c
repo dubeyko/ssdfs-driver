@@ -864,7 +864,7 @@ int ssdfs_segment_tree_add(struct ssdfs_fs_info *fsi,
 		goto finish_add_segment;
 	}
 
-	result = xa_store(&fsi->segs_tree.objects, si->seg_id, si, GFP_KERNEL);
+	result = xa_store(&fsi->segs_tree.objects, si->seg_id, si, GFP_NOFS);
 	if (xa_is_err(result)) {
 		err = xa_err(result);
 		SSDFS_ERR("fail to store segment object: "

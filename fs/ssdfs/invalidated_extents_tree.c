@@ -475,7 +475,7 @@ int ssdfs_invextree_get_start_hash(struct ssdfs_invextree_info *tree,
 				   u64 *start_hash)
 {
 	struct ssdfs_btree_node *node;
-	u64 extents_count;
+	s64 extents_count;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -504,7 +504,7 @@ int ssdfs_invextree_get_start_hash(struct ssdfs_invextree_info *tree,
 
 	if (extents_count < 0) {
 		SSDFS_WARN("invalid invalidated extents count: "
-			   "extents_count %llu\n",
+			   "extents_count %lld\n",
 			   extents_count);
 		return -ERANGE;
 	} else if (extents_count == 0)

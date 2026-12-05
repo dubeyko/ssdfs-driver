@@ -207,6 +207,21 @@ static int ssdfs_lz4_compress(struct list_head *ws,
 		goto failed_compress;
 	}
 
+	/*
+	 * Compression makes sense only if compressed data is
+	 * smaller than the input. Callers rely on -E2BIG to
+	 * store the data uncompressed (as for ZLIB compressor).
+	 */
+	if ((size_t)compress_size >= *srclen) {
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("unable to compress: "
+			  "compress_size %d, srclen %zu\n",
+			  compress_size, *srclen);
+#endif /* CONFIG_SSDFS_DEBUG */
+		err = -E2BIG;
+		goto failed_compress;
+	}
+
 	if ((size_t)compress_size > *destlen) {
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("unable to compress: compress_size %d, "

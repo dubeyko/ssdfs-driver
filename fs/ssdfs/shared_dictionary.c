@@ -602,6 +602,14 @@ int ssdfs_shared_dict_btree_init(struct ssdfs_fs_info *fsi)
 
 	tree = fsi->shdictree;
 
+	/*
+	 * The thread is started already. The thread pre-fetches
+	 * the nodes under the lock. So, the thread can see
+	 * SSDFS_SHDICT_BTREE_UNDER_INIT state only with the whole
+	 * set of pre-fetch requests in the queue.
+	 */
+	down_write(&tree->lock);
+
 	switch (atomic_read(&tree->state)) {
 	case SSDFS_SHDICT_BTREE_CREATED:
 		atomic_set(&tree->state, SSDFS_SHDICT_BTREE_UNDER_INIT);
@@ -649,6 +657,8 @@ int ssdfs_shared_dict_btree_init(struct ssdfs_fs_info *fsi)
 	}
 
 finish_init:
+	up_write(&tree->lock);
+
 	ssdfs_debug_shdict_btree_object(tree);
 	wake_up_all(&tree->wait_queue);
 
@@ -702,13 +712,15 @@ void ssdfs_shared_dict_read_req_dec(struct ssdfs_shared_dict_btree_info *tree)
  * ssdfs_shared_dict_btree_flush() - flush dirty shared dictionary btree
  * @tree: pointer on shared dictionary btree object
  *
- * This method tries to flush the dirty inodes btree.
+ * This method tries to flush the dirty shared dictionary btree.
+ * The tree under initialization is not dirty (nothing to flush).
  *
  * RETURN:
  * [success]
  * [failure] - error code:
  *
  * %-ERANGE     - internal error.
+ * %-ENOMEM     - fail to allocate memory.
  */
 int ssdfs_shared_dict_btree_flush(struct ssdfs_shared_dict_btree_info *tree)
 {
@@ -729,6 +741,20 @@ int ssdfs_shared_dict_btree_flush(struct ssdfs_shared_dict_btree_info *tree)
 	if (atomic_read(&tree->state) == SSDFS_SHDICT_BTREE_CORRUPTED) {
 		SSDFS_WARN("shared dictionary is corrupted\n");
 		return -ERANGE;
+	}
+
+	/*
+	 * The shared dictionary cannot be dirty under initialization:
+	 * the nodes' pre-fetch only reads the existing nodes, and
+	 * a new name is added only after the end of initialization
+	 * (ssdfs_shared_dict_save_name() waits for it).
+	 * So, there is nothing to flush.
+	 */
+	if (atomic_read(&tree->state) == SSDFS_SHDICT_BTREE_UNDER_INIT) {
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("shared dictionary is under initialization\n");
+#endif /* CONFIG_SSDFS_DEBUG */
+		return 0;
 	}
 
 	ptr = &tree->requests;
@@ -758,6 +784,15 @@ int ssdfs_shared_dict_btree_flush(struct ssdfs_shared_dict_btree_info *tree)
 		}
 
 		switch (ni->type) {
+		case SSDFS_INIT_SHDICT_NODE:
+			/*
+			 * Not expected: the flush is skipped under
+			 * initialization. Defensive check:
+			 * return the request to the thread.
+			 */
+			ssdfs_names_queue_add_head(&ptr->queue, ni);
+			goto try_to_flush;
+
 		case SSDFS_NAME_ADD:
 			ssdfs_btree_search_init(search);
 

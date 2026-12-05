@@ -2672,8 +2672,12 @@ int ssdfs_btree_pre_flush_root_node(struct ssdfs_btree_node *node)
 
 	root_node = &node->raw.root_node;
 
+	/*
+	 * The height of root node is zero for the root-only
+	 * (empty) tree. The tree's height is 1 in such case.
+	 */
 	height = atomic_read(&node->height);
-	if (height >= U8_MAX || height <= 0) {
+	if (height >= U8_MAX || height < 0) {
 		SSDFS_ERR("invalid height %d\n", height);
 		return -ERANGE;
 	}
@@ -13822,6 +13826,7 @@ int __ssdfs_btree_node_move_items_range(struct ssdfs_btree_node *src,
 	down_read(&dst->full_lock);
 	err = dst->node_ops->find_range(dst, search);
 	up_read(&dst->full_lock);
+
 	if (err == -ENODATA) {
 		err = 0;
 		/*
@@ -17621,6 +17626,79 @@ finish_invalidate_root_node_hierarchy:
 }
 
 /*
+ * ssdfs_btree_search_set_inline_raw_buf() - use inline buffer of search
+ * @tree: btree object
+ * @search: search object
+ *
+ * This method sets the inline buffer of search object (search->raw)
+ * as a buffer for one item of the tree.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - tree type has no inline buffer.
+ */
+static
+int ssdfs_btree_search_set_inline_raw_buf(struct ssdfs_btree *tree,
+					  struct ssdfs_btree_search *search)
+{
+	void *ptr;
+	size_t size;
+
+	switch (tree->type) {
+	case SSDFS_INODES_BTREE:
+		ptr = &search->raw.inode;
+		size = sizeof(search->raw.inode);
+		break;
+
+	case SSDFS_EXTENTS_BTREE:
+		ptr = &search->raw.fork;
+		size = sizeof(search->raw.fork);
+		break;
+
+	case SSDFS_DENTRIES_BTREE:
+		ptr = &search->raw.dentry;
+		size = sizeof(search->raw.dentry);
+		break;
+
+	case SSDFS_XATTR_BTREE:
+	case SSDFS_SHARED_XATTR_BTREE:
+		ptr = &search->raw.xattr;
+		size = sizeof(search->raw.xattr);
+		break;
+
+	case SSDFS_SHARED_EXTENTS_BTREE:
+		ptr = &search->raw.shared_extent;
+		size = sizeof(search->raw.shared_extent);
+		break;
+
+	case SSDFS_SNAPSHOTS_BTREE:
+		/* snapshot and PEB2time records have the same size */
+		BUILD_BUG_ON(sizeof(struct ssdfs_snapshot) !=
+				sizeof(struct ssdfs_peb2time_set));
+		ptr = &search->raw.snapshot;
+		size = sizeof(search->raw.snapshot);
+		break;
+
+	case SSDFS_INVALIDATED_EXTENTS_BTREE:
+		ptr = &search->raw.invalidated_extent;
+		size = sizeof(search->raw.invalidated_extent);
+		break;
+
+	default:
+		SSDFS_ERR("unsupported tree type %#x\n",
+			  tree->type);
+		return -ERANGE;
+	}
+
+	search->result.raw_buf.place.ptr = ptr;
+	search->result.raw_buf.item_size = size;
+
+	return 0;
+}
+
+/*
  * __ssdfs_btree_node_extract_range() - extract range of items from node
  * @node: pointer on node object
  * @start_index: starting index of the range
@@ -17732,40 +17810,10 @@ int __ssdfs_btree_node_extract_range(struct ssdfs_btree_node *node,
 	case SSDFS_BTREE_SEARCH_UNKNOWN_BUFFER_STATE:
 	case SSDFS_BTREE_SEARCH_INLINE_BUFFER:
 		if (count == 1) {
-			switch (tree->type) {
-			case SSDFS_INODES_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.inode;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.inode);
-				break;
-
-			case SSDFS_EXTENTS_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.fork;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.fork);
-				break;
-
-			case SSDFS_DENTRIES_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.dentry;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.dentry);
-				break;
-
-			case SSDFS_XATTR_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.xattr;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.xattr);
-				break;
-
-			default:
-				SSDFS_ERR("unsupported tree type %#x\n",
-					  tree->type);
-				return -ERANGE;
-			}
+			err = ssdfs_btree_search_set_inline_raw_buf(tree,
+								 search);
+			if (unlikely(err))
+				return err;
 
 			search->result.raw_buf.state =
 					SSDFS_BTREE_SEARCH_INLINE_BUFFER;
@@ -17785,40 +17833,10 @@ int __ssdfs_btree_node_extract_range(struct ssdfs_btree_node *node,
 		if (count == 1) {
 			ssdfs_btree_search_free_result_buf(search);
 
-			switch (tree->type) {
-			case SSDFS_INODES_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.inode;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.inode);
-				break;
-
-			case SSDFS_EXTENTS_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.fork;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.fork);
-				break;
-
-			case SSDFS_DENTRIES_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.dentry;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.dentry);
-				break;
-
-			case SSDFS_XATTR_BTREE:
-				search->result.raw_buf.place.ptr =
-							&search->raw.xattr;
-				search->result.raw_buf.item_size =
-						sizeof(search->raw.xattr);
-				break;
-
-			default:
-				SSDFS_ERR("unsupported tree type %#x\n",
-					  tree->type);
-				return -ERANGE;
-			}
+			err = ssdfs_btree_search_set_inline_raw_buf(tree,
+								 search);
+			if (unlikely(err))
+				return err;
 
 			search->result.raw_buf.state =
 					SSDFS_BTREE_SEARCH_INLINE_BUFFER;

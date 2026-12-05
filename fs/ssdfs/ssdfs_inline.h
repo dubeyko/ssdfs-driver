@@ -966,16 +966,46 @@ bool is_ssdfs_magic_valid(struct ssdfs_signature *magic)
 #define ssdfs_test_opt(o, opt)		((o) & SSDFS_MOUNT_##opt)
 
 /*
- * Runtime state flags stored in ssdfs_fs_info.s_ssdfs_flags.
- * Use set_bit/test_bit for atomic access.
+ * Runtime flags of the file system.
+ * Use set_bit/test_bit/clear_bit: these bit operations are atomic.
+ *
+ * The constants are bit numbers (not masks).
+ *
+ * SSDFS_FLAGS_SHUTDOWN_BIT: forced shutdown in progress
+ * SSDFS_FLAGS_DISCARD_DIRTY_METADATA_BIT: dirty metadata of RO volume
+ *                                         can be discarded
  */
-#define SSDFS_FLAGS_SHUTDOWN		0	/* forced shutdown in progress */
+#define SSDFS_FLAGS_SHUTDOWN_BIT		0
+#define SSDFS_FLAGS_DISCARD_DIRTY_METADATA_BIT	1
 
 static inline bool ssdfs_forced_shutdown(struct super_block *sb)
 {
 	struct ssdfs_fs_info *fsi = SSDFS_FS_I(sb);
 
-	return test_bit(SSDFS_FLAGS_SHUTDOWN, &fsi->s_ssdfs_flags);
+	return test_bit(SSDFS_FLAGS_SHUTDOWN_BIT, &fsi->global_fs_flags);
+}
+
+/*
+ * ssdfs_can_discard_dirty_metadata() - check that dirty metadata can be lost
+ * @fsi: pointer on shared file system object
+ *
+ * The failed remount into RW state can leave dirty metadata in memory
+ * (for example, partially created inodes btree). The volume returns into
+ * RO state and the dirty metadata is never flushed. The on-disk state
+ * is consistent because the superblock has not been committed. So, such
+ * dirty metadata has to be discarded during unmount without any complaint.
+ */
+static inline
+bool ssdfs_can_discard_dirty_metadata(struct ssdfs_fs_info *fsi)
+{
+	bool can_discard;
+	bool is_rdonly;
+
+	can_discard = test_bit(SSDFS_FLAGS_DISCARD_DIRTY_METADATA_BIT,
+				&fsi->global_fs_flags);
+	is_rdonly = fsi->sb->s_flags & SB_RDONLY;
+
+	return can_discard && is_rdonly;
 }
 
 #define SSDFS_LOG_FOOTER_OFF(seg_hdr)({ \

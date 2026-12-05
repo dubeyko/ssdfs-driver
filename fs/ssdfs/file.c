@@ -3034,8 +3034,17 @@ int ssdfs_issue_write_request(struct writeback_control *wbc,
 							   last_folio_index);
 				ssdfs_pagecache_account_folio(fsi, folio);
 				if (IS_ERR(folio) && PTR_ERR(folio) == -ENOENT) {
+					unsigned int nofs_flags;
+
+					/*
+					 * Writeback context: the page cache
+					 * allocation must not recurse into
+					 * the file system.
+					 */
+					nofs_flags = memalloc_nofs_save();
 					folio = filemap_grab_folio(mapping,
 							    last_folio_index);
+					memalloc_nofs_restore(nofs_flags);
 					ssdfs_pagecache_account_folio(fsi, folio);
 					if (!folio) {
 						err = -ERANGE;
@@ -3869,7 +3878,7 @@ int ssdfs_writepages(struct address_space *mapping,
 	pgoff_t end;		/* Inclusive */
 	pgoff_t done_index = 0;
 	int range_whole = 0;
-	int tag;
+	xa_mark_t tag;
 	int i;
 	int done = 0;
 	int res;

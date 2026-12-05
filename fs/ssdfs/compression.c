@@ -118,6 +118,25 @@ static inline bool unable_decompress(int type)
 	return false;
 }
 
+/*
+ * ssdfs_is_compression_type_supported() - check compression type support
+ * @type: compression type
+ *
+ * This function checks that @type is a valid compression type and
+ * the corresponding compressor is available (registered) for
+ * compression and decompression.
+ */
+bool ssdfs_is_compression_type_supported(int type)
+{
+	if (type < SSDFS_COMPR_NONE || type >= SSDFS_COMPR_TYPES_CNT)
+		return false;
+
+	if (type == SSDFS_COMPR_NONE)
+		return true;
+
+	return !unable_compress(type) && !unable_decompress(type);
+}
+
 static int ssdfs_none_compress(struct list_head *ws_ptr,
 				unsigned char *data_in,
 				unsigned char *cdata_out,

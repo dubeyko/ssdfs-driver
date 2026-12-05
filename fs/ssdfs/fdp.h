@@ -15,14 +15,7 @@
 #define _SSDFS_FDP_H
 
 #include <linux/ssdfs_fs.h>
-
-/*
- * SSDFS_FDP_STREAM_NONE - no explicit placement hint (device default)
- *
- * Using stream 0 tells the block layer and FDP-capable NVMe devices to
- * apply their own placement policy, giving up host-directed placement.
- */
-#define SSDFS_FDP_STREAM_NONE		0
+#include <linux/ssdfs_ioctl.h>
 
 /*
  * Minimum number of FDP write streams required to activate FDP support.
@@ -31,26 +24,9 @@
 #define SSDFS_FDP_MIN_STREAMS		2
 
 /*
- * struct ssdfs_fdp_hint - per-file FDP write-stream preference
- * @write_stream: FDP placement stream ID for this file's user data.
- * @reserved: padding, must be zero
+ * SSDFS_FDP_STREAM_NONE, struct ssdfs_fdp_hint, and struct ssdfs_fdp_info
+ * are parts of IOCTL interface. They are declared in <linux/ssdfs_ioctl.h>.
  */
-struct ssdfs_fdp_hint {
-	__u8  write_stream;
-	__u8  reserved[3];
-};
-
-/*
- * struct ssdfs_fdp_info - FDP capability and current configuration
- * @streams_count: number of FDP write streams on this device (0 = no FDP)
- * @inode_stream: the explicit stream set on the queried inode (0 = auto)
- * @reserved: padding, must be zero
- */
-struct ssdfs_fdp_info {
-	__u16 streams_count;
-	__u8  inode_stream;
-	__u8  reserved;
-};
 
 void ssdfs_bdev_detect_fdp(struct ssdfs_fs_info *fsi);
 u8 ssdfs_seg2fdp_stream(struct ssdfs_fs_info *fsi, int type);

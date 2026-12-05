@@ -377,7 +377,7 @@ static int fake_zns_sync_folio_request_success(struct super_block *sb,
 						struct folio *folio,
 						sector_t zone_start,
 						loff_t offset,
-						unsigned int op, int op_flags)
+						blk_opf_t op_flags)
 {
 	return 0;
 }
@@ -386,7 +386,7 @@ static int fake_zns_sync_folio_request_error(struct super_block *sb,
 					      struct folio *folio,
 					      sector_t zone_start,
 					      loff_t offset,
-					      unsigned int op, int op_flags)
+					      blk_opf_t op_flags)
 {
 	return -EIO;
 }
@@ -395,7 +395,7 @@ static int fake_zns_sync_batch_request_success(struct super_block *sb,
 						struct folio_batch *batch,
 						sector_t zone_start,
 						loff_t offset,
-						unsigned int op, int op_flags)
+						blk_opf_t op_flags)
 {
 	return 0;
 }
@@ -404,7 +404,7 @@ static int fake_zns_sync_batch_request_error(struct super_block *sb,
 					      struct folio_batch *batch,
 					      sector_t zone_start,
 					      loff_t offset,
-					      unsigned int op, int op_flags)
+					      blk_opf_t op_flags)
 {
 	return -EIO;
 }
@@ -421,8 +421,7 @@ static void test_sync_folio_request_redirect_success(struct kunit *test)
 	 * submit_bio_wait() against an unusable fake block device. The
 	 * static stub prologue fires before any of that happens.
 	 */
-	err = ssdfs_zns_sync_folio_request(NULL, NULL, 0, 0,
-					   REQ_OP_WRITE, REQ_SYNC);
+	err = ssdfs_zns_sync_folio_request(NULL, NULL, 0, 0, REQ_SYNC);
 	KUNIT_EXPECT_EQ(test, 0, err);
 }
 
@@ -434,8 +433,7 @@ static void test_sync_folio_request_redirect_propagates_error(
 	kunit_activate_static_stub(test, ssdfs_zns_sync_folio_request,
 				   fake_zns_sync_folio_request_error);
 
-	err = ssdfs_zns_sync_folio_request(NULL, NULL, 0, 0,
-					   REQ_OP_WRITE, REQ_SYNC);
+	err = ssdfs_zns_sync_folio_request(NULL, NULL, 0, 0, REQ_SYNC);
 	KUNIT_EXPECT_EQ(test, -EIO, err);
 }
 
@@ -446,8 +444,7 @@ static void test_sync_batch_request_redirect_success(struct kunit *test)
 	kunit_activate_static_stub(test, ssdfs_zns_sync_batch_request,
 				   fake_zns_sync_batch_request_success);
 
-	err = ssdfs_zns_sync_batch_request(NULL, NULL, 0, 0,
-					   REQ_OP_WRITE, REQ_SYNC);
+	err = ssdfs_zns_sync_batch_request(NULL, NULL, 0, 0, REQ_SYNC);
 	KUNIT_EXPECT_EQ(test, 0, err);
 }
 
@@ -459,8 +456,7 @@ static void test_sync_batch_request_redirect_propagates_error(
 	kunit_activate_static_stub(test, ssdfs_zns_sync_batch_request,
 				   fake_zns_sync_batch_request_error);
 
-	err = ssdfs_zns_sync_batch_request(NULL, NULL, 0, 0,
-					   REQ_OP_WRITE, REQ_SYNC);
+	err = ssdfs_zns_sync_batch_request(NULL, NULL, 0, 0, REQ_SYNC);
 	KUNIT_EXPECT_EQ(test, -EIO, err);
 }
 
@@ -732,6 +728,173 @@ static void test_write_blocks_end_to_end_error(struct kunit *test)
 }
 
 /*
+ * Test cases for the arguments that ssdfs_zns_write_block()/
+ * ssdfs_zns_write_blocks() pass to the sync request functions.
+ * The fakes record the arguments into the context of the current
+ * test (test->priv). The REQ_OP_ZONE_APPEND operation itself is
+ * defined inside of the sync request functions and it is not
+ * visible here.
+ */
+struct zns_sync_request_args {
+	int calls;
+	sector_t zone_start;
+	loff_t offset;
+	blk_opf_t op_flags;
+	unsigned int folios_count;
+};
+
+static int fake_zns_sync_folio_request_record(struct super_block *sb,
+					       struct folio *folio,
+					       sector_t zone_start,
+					       loff_t offset,
+					       blk_opf_t op_flags)
+{
+	struct zns_sync_request_args *args = kunit_get_current_test()->priv;
+
+	args->calls++;
+	args->zone_start = zone_start;
+	args->offset = offset;
+	args->op_flags = op_flags;
+	args->folios_count = 1;
+	return 0;
+}
+
+static int fake_zns_sync_batch_request_record(struct super_block *sb,
+					       struct folio_batch *batch,
+					       sector_t zone_start,
+					       loff_t offset,
+					       blk_opf_t op_flags)
+{
+	struct zns_sync_request_args *args = kunit_get_current_test()->priv;
+
+	args->calls++;
+	args->zone_start = zone_start;
+	args->offset = offset;
+	args->op_flags = op_flags;
+	args->folios_count = folio_batch_count(batch);
+	return 0;
+}
+
+static void test_write_block_passes_request_args(struct kunit *test)
+{
+	struct zns_sync_request_args args = {0};
+	struct super_block *sb;
+	struct ssdfs_fs_info *fsi;
+	struct folio *folio;
+	u32 erasesize = 2 * 1024 * 1024; /* 2 MiB */
+	/* offset in the middle of zone 1 */
+	loff_t offset = erasesize + PAGE_SIZE;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	kunit_skip(test, "requires !CONFIG_SSDFS_DEBUG (BUG_ON derefs sb->s_bdev)");
+	return;
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	test->priv = &args;
+
+	sb = kzalloc(sizeof(*sb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sb);
+
+	fsi = kzalloc(sizeof(*fsi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fsi);
+	sb->s_fs_info = fsi;
+	sb->s_flags = 0;
+	fsi->erasesize = erasesize;
+	atomic_set(&fsi->pending_bios, 0);
+
+	folio = folio_alloc(GFP_KERNEL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, folio);
+	folio_mark_dirty(folio);
+	/* extra ref: ssdfs_zns_write_block() consumes one via ssdfs_folio_put() */
+	folio_get(folio);
+
+	kunit_activate_static_stub(test, ssdfs_zns_sync_folio_request,
+				   fake_zns_sync_folio_request_record);
+
+	err = ssdfs_zns_devops.write_block(sb, offset, folio,
+					   SSDFS_FDP_STREAM_NONE);
+	KUNIT_EXPECT_EQ(test, 0, err);
+	KUNIT_EXPECT_EQ(test, 1, args.calls);
+	KUNIT_EXPECT_EQ(test, (u32)(__force u32)REQ_SYNC,
+			(u32)(__force u32)args.op_flags);
+	KUNIT_EXPECT_EQ(test, offset, args.offset);
+	/* the request goes to the start of the zone */
+	KUNIT_EXPECT_EQ(test, (sector_t)erasesize >> SECTOR_SHIFT,
+			args.zone_start);
+	KUNIT_EXPECT_EQ(test, 1U, args.folios_count);
+
+	folio_put(folio);
+	kfree(fsi);
+	kfree(sb);
+}
+
+static void test_write_blocks_passes_request_args(struct kunit *test)
+{
+	struct zns_sync_request_args args = {0};
+	struct super_block *sb;
+	struct ssdfs_fs_info *fsi;
+	struct folio_batch batch;
+	struct folio *folio1, *folio2;
+	u32 erasesize = 2 * 1024 * 1024; /* 2 MiB */
+	/* offset in the middle of zone 2 */
+	loff_t offset = 2 * (loff_t)erasesize + PAGE_SIZE;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	kunit_skip(test, "requires !CONFIG_SSDFS_DEBUG (BUG_ON derefs sb->s_bdev)");
+	return;
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	test->priv = &args;
+
+	sb = kzalloc(sizeof(*sb), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, sb);
+
+	fsi = kzalloc(sizeof(*fsi), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, fsi);
+	sb->s_fs_info = fsi;
+	sb->s_flags = 0;
+	fsi->erasesize = erasesize;
+	atomic_set(&fsi->pending_bios, 0);
+
+	folio1 = folio_alloc(GFP_KERNEL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, folio1);
+	folio2 = folio_alloc(GFP_KERNEL, 0);
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, folio2);
+
+	folio_mark_dirty(folio1);
+	folio_mark_dirty(folio2);
+	/* extra refs: ssdfs_zns_write_blocks() consumes one each */
+	folio_get(folio1);
+	folio_get(folio2);
+
+	folio_batch_init(&batch);
+	folio_batch_add(&batch, folio1);
+	folio_batch_add(&batch, folio2);
+
+	kunit_activate_static_stub(test, ssdfs_zns_sync_batch_request,
+				   fake_zns_sync_batch_request_record);
+
+	err = ssdfs_zns_devops.write_blocks(sb, offset, &batch,
+					    SSDFS_FDP_STREAM_NONE);
+	KUNIT_EXPECT_EQ(test, 0, err);
+	KUNIT_EXPECT_EQ(test, 1, args.calls);
+	KUNIT_EXPECT_EQ(test, (u32)(__force u32)REQ_SYNC,
+			(u32)(__force u32)args.op_flags);
+	KUNIT_EXPECT_EQ(test, offset, args.offset);
+	/* the request goes to the start of the zone */
+	KUNIT_EXPECT_EQ(test, (sector_t)(2 * (loff_t)erasesize) >> SECTOR_SHIFT,
+			args.zone_start);
+	KUNIT_EXPECT_EQ(test, 2U, args.folios_count);
+
+	folio_put(folio1);
+	folio_put(folio2);
+	kfree(fsi);
+	kfree(sb);
+}
+
+/*
  * Test cases for the ssdfs_zns_read_block()/ssdfs_zns_read_blocks()
  * delegation to the (already thoroughly tested in dev_bdev_test.c)
  * ssdfs_bdev_read_block()/ssdfs_bdev_read_blocks() implementation.
@@ -741,8 +904,8 @@ static void test_write_blocks_end_to_end_error(struct kunit *test)
 static int fake_bdev_sync_folio_request_success(struct super_block *sb,
 						 struct folio *folio,
 						 loff_t offset,
-						 unsigned int op,
-						 int op_flags,
+						 blk_opf_t op,
+						 blk_opf_t op_flags,
 						 u8 write_stream)
 {
 	return 0;
@@ -751,8 +914,8 @@ static int fake_bdev_sync_folio_request_success(struct super_block *sb,
 static int fake_bdev_sync_folio_request_error(struct super_block *sb,
 					       struct folio *folio,
 					       loff_t offset,
-					       unsigned int op,
-					       int op_flags,
+					       blk_opf_t op,
+					       blk_opf_t op_flags,
 					       u8 write_stream)
 {
 	return -EIO;
@@ -852,6 +1015,8 @@ static struct kunit_case dev_zns_test_cases[] = {
 	KUNIT_CASE(test_write_block_end_to_end_error),
 	KUNIT_CASE(test_write_blocks_end_to_end_success),
 	KUNIT_CASE(test_write_blocks_end_to_end_error),
+	KUNIT_CASE(test_write_block_passes_request_args),
+	KUNIT_CASE(test_write_blocks_passes_request_args),
 	KUNIT_CASE(test_read_block_delegates_to_bdev_success),
 	KUNIT_CASE(test_read_block_delegates_to_bdev_error),
 	{}

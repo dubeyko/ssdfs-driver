@@ -21,6 +21,19 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/slab.h>
+#include <linux/folio_batch.h>
+#include <linux/wait.h>
+
+#include "peb_mapping_queue.h"
+#include "peb_mapping_table_cache.h"
+#include "folio_vector.h"
+#include "ssdfs.h"
+#include "folio_array.h"
+#include "peb.h"
+#include "offset_translation_table.h"
+#include "peb_container.h"
+#include "segment_bitmap.h"
 
 /*
  * Table for determination presence of clean segment

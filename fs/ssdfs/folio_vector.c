@@ -311,7 +311,7 @@ int ssdfs_folio_vector_add(struct ssdfs_folio_vector *array,
 	}
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	ret = xa_store(&array->xa, array->count, folio, GFP_KERNEL);
+	ret = xa_store(&array->xa, array->count, folio, GFP_NOFS);
 	if (xa_is_err(ret)) {
 		int err = xa_err(ret);
 

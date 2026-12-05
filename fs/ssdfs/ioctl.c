@@ -161,7 +161,11 @@ static int ssdfs_ioctl_list_snapshots(struct file *file, void __user *arg)
 	}
 
 	err = ssdfs_execute_list_snapshots_request(&fsi->snapshots, snr);
-	if (unlikely(err)) {
+	if (err == -ENODATA || err == -E2BIG) {
+		SSDFS_DBG("unable to get the snapshots list: "
+			  "err %d\n", err);
+		goto finish_list_snapshots;
+	} else if (unlikely(err)) {
 		SSDFS_ERR("fail to get the snapshots list: "
 			  "err %d\n", err);
 		goto finish_list_snapshots;
@@ -174,7 +178,7 @@ static int ssdfs_ioctl_list_snapshots(struct file *file, void __user *arg)
 	}
 
 finish_list_snapshots:
-	if (!snr)
+	if (snr)
 		ssdfs_snapshot_request_free(snr);
 
 	return err;
@@ -210,7 +214,7 @@ static int ssdfs_ioctl_modify_snapshot(struct file *file, void __user *arg)
 	}
 
 finish_modify_snapshot:
-	if (!snr)
+	if (snr)
 		ssdfs_snapshot_request_free(snr);
 
 	return err;
@@ -246,7 +250,7 @@ static int ssdfs_ioctl_remove_snapshot(struct file *file, void __user *arg)
 	}
 
 finish_remove_snapshot:
-	if (!snr)
+	if (snr)
 		ssdfs_snapshot_request_free(snr);
 
 	return err;
@@ -282,7 +286,7 @@ static int ssdfs_ioctl_remove_range(struct file *file, void __user *arg)
 	}
 
 finish_remove_range:
-	if (!snr)
+	if (snr)
 		ssdfs_snapshot_request_free(snr);
 
 	return err;
@@ -325,7 +329,7 @@ static int ssdfs_ioctl_show_snapshot_details(struct file *file,
 	}
 
 finish_show_snapshot_details:
-	if (!snr)
+	if (snr)
 		ssdfs_snapshot_request_free(snr);
 
 	return err;
@@ -354,7 +358,11 @@ static int ssdfs_ioctl_list_snapshot_rules(struct file *file, void __user *arg)
 	}
 
 	err = ssdfs_execute_list_snapshot_rules_request(fsi, snr);
-	if (unlikely(err)) {
+	if (err == -ENODATA || err == -E2BIG) {
+		SSDFS_DBG("unable to get the snapshot rules list: "
+			  "err %d\n", err);
+		goto finish_list_snapshot_rules;
+	} else if (unlikely(err)) {
 		SSDFS_ERR("fail to get the snapshot rules list: "
 			  "err %d\n", err);
 		goto finish_list_snapshot_rules;
@@ -367,7 +375,7 @@ static int ssdfs_ioctl_list_snapshot_rules(struct file *file, void __user *arg)
 	}
 
 finish_list_snapshot_rules:
-	if (!snr)
+	if (snr)
 		ssdfs_snapshot_request_free(snr);
 
 	return err;
@@ -400,6 +408,16 @@ static int ssdfs_ioctl_tunefs_set_fs_config(struct file *file, void __user *arg)
 	struct ssdfs_tunefs_options config;
 	size_t options_size = sizeof(struct ssdfs_tunefs_options);
 	int err = 0;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	/*
+	 * The request is only saved in memory here. It is applied
+	 * during unmount or during remount from RO into RW state.
+	 * So, it is possible to make the request for the volume
+	 * in RO state too.
+	 */
 
 	if (copy_from_user(&config, arg, options_size)) {
 		return -EFAULT;
@@ -450,10 +468,10 @@ static int ssdfs_ioctl_force_shutdown(struct file *file, void __user *arg)
 		if (sb->s_bdev)
 			sync_blockdev(sb->s_bdev);
 		thaw_super(sb, FREEZE_HOLDER_KERNEL, NULL);
-		set_bit(SSDFS_FLAGS_SHUTDOWN, &fsi->s_ssdfs_flags);
+		set_bit(SSDFS_FLAGS_SHUTDOWN_BIT, &fsi->global_fs_flags);
 		break;
 	case SSDFS_GOING_DOWN_NOSYNC:
-		set_bit(SSDFS_FLAGS_SHUTDOWN, &fsi->s_ssdfs_flags);
+		set_bit(SSDFS_FLAGS_SHUTDOWN_BIT, &fsi->global_fs_flags);
 		break;
 	default:
 		return -EINVAL;

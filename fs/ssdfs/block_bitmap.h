@@ -192,6 +192,12 @@ enum {
 	SSDFS_BLK_BMAP_INIT,
 };
 
+/* Search tables (block_bitmap_tables.c) */
+extern const bool detect_free_blk[U8_MAX + 1];
+extern const bool detect_pre_allocated_blk[U8_MAX + 1];
+extern const bool detect_valid_blk[U8_MAX + 1];
+extern const bool detect_invalid_blk[U8_MAX + 1];
+
 /* Function prototypes */
 int ssdfs_block_bmap_create(struct ssdfs_fs_info *fsi,
 			    struct ssdfs_block_bmap *bmap,

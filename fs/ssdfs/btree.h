@@ -135,9 +135,12 @@ enum {
 	SSDFS_BTREE_STATE_MAX
 };
 
-/* Radix tree tags */
-#define SSDFS_BTREE_NODE_DIRTY_TAG	PAGECACHE_TAG_DIRTY
-#define SSDFS_BTREE_NODE_TOWRITE_TAG	PAGECACHE_TAG_TOWRITE
+/*
+ * Radix tree tags: the radix tree API takes the tag
+ * as unsigned int (not xa_mark_t of the XArray API).
+ */
+#define SSDFS_BTREE_NODE_DIRTY_TAG	(0)
+#define SSDFS_BTREE_NODE_TOWRITE_TAG	(2)
 
 /*
  * Btree API

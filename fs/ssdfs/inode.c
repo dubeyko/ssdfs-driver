@@ -625,7 +625,7 @@ struct inode *ssdfs_new_inode(struct mnt_idmap *idmap,
 	err = ssdfs_inodes_btree_allocate(itree, &ino, search);
 	ssdfs_btree_search_free(search);
 
-	if (err == -ENOSPC) {
+	if (err == -ENOSPC || err == -EROFS) {
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("unable to allocate an inode: "
 			  "dir_ino %llu, err %d\n",

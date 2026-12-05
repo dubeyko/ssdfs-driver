@@ -237,6 +237,16 @@ void ssdfs_segment_blk_bmap_destroy(struct ssdfs_segment_blk_bmap *ptr)
 	atomic_set(&ptr->seg_reserved_metapages, 0);
 
 	for (i = 0; i < ptr->pebs_count; i++) {
+		if (ssdfs_can_discard_dirty_metadata(ptr->parent_si->fsi)) {
+			int j;
+
+			/* dirty state will be never flushed */
+			for (j = 0; j < SSDFS_PEB_BLK_BMAP_ITEMS_MAX; j++) {
+				ssdfs_block_bmap_clear_dirty_state(
+						&ptr->peb[i].buffer[j]);
+			}
+		}
+
 		err = ssdfs_peb_blk_bmap_destroy(&ptr->peb[i]);
 		if (unlikely(err)) {
 			SSDFS_ERR("block bitmap destroy failure: "

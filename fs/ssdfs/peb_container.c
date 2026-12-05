@@ -4527,6 +4527,20 @@ int ssdfs_peb_container_create_destination(struct ssdfs_peb_container *ptr)
 	migration_threshold = fsi->migration_threshold;
 	spin_unlock(&fsi->volume_state_lock);
 
+	if (si->seg_type == SSDFS_USER_DATA_SEG_TYPE) {
+		u16 user_data_threshold =
+			fsi->metadata_options.user_data.migration_threshold;
+
+		/* user data segments can have dedicated threshold */
+		if (user_data_threshold > 0 &&
+		    user_data_threshold <= fsi->pebs_per_seg)
+			migration_threshold = user_data_threshold;
+	}
+
+	if (migration_threshold == 0 ||
+	    migration_threshold > fsi->pebs_per_seg)
+		migration_threshold = fsi->pebs_per_seg;
+
 	migration_state = atomic_read(&ptr->migration_state);
 
 	if (migration_state != SSDFS_PEB_NOT_MIGRATING) {

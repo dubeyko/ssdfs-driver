@@ -2916,8 +2916,8 @@ bool is_it_time_process_pre_erase_pebs(struct ssdfs_peb_mapping_table *tbl)
 	 !is_ssdfs_peb_mapping_queue_empty(&cache->pm_queue))
 #define MAPTBL_THREAD_UNMOUNT_WAKE_CONDITION() \
 	(kthread_should_stop())
-#define MAPTBL_THREAD_RDONLY_WAKE_CONDITION() \
-	(kthread_should_stop())
+#define MAPTBL_THREAD_RDONLY_WAKE_CONDITION(fsi) \
+	(kthread_should_stop() || !sb_rdonly((fsi)->sb))
 #define MAPTBL_FAILED_THREAD_WAKE_CONDITION() \
 	(kthread_should_stop())
 
@@ -3162,7 +3162,7 @@ sleep_during_unmount_in_progress:
 
 sleep_read_only_maptbl_thread:
 	wait_event_interruptible_timeout(*wait_queue,
-					 MAPTBL_THREAD_RDONLY_WAKE_CONDITION(),
+					 MAPTBL_THREAD_RDONLY_WAKE_CONDITION(fsi),
 					 SSDFS_DEFAULT_TIMEOUT);
 	goto repeat;
 

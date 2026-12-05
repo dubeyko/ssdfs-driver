@@ -61,6 +61,7 @@ struct ssdfs_free_inode_range_queue {
 
 /*
  * struct ssdfs_inodes_btree_info - inodes btree info
+ * @state: inodes btree state
  * @tree_lock: inodes btree lock
  * @generic_tree: generic btree description
  * @lock: inodes btree lock
@@ -77,6 +78,7 @@ struct ssdfs_free_inode_range_queue {
  * @fsi: pointer on shared file system object
  */
 struct ssdfs_inodes_btree_info {
+	atomic_t state;
 	struct rw_semaphore tree_lock;
 	struct ssdfs_btree generic_tree;
 
@@ -111,6 +113,32 @@ struct ssdfs_inodes_btree_info {
 	struct ssdfs_free_inode_range_queue free_inodes_queue;
 
 	struct ssdfs_fs_info *fsi;
+};
+
+/*
+ * Inodes tree states
+ *
+ * Freshly created volume keeps the root folder's inode in volume
+ * state only (inline inodes btree). The first mount converts
+ * the inline btree into generic one. The empty generic btree
+ * is re-created during mount too. But it requires write operations.
+ * If the volume is mounted in RO mode, then the creation of generic
+ * btree is deferred until remount in RW mode
+ * (SSDFS_INODES_BTREE_CREATION_DEFERRED state). Only root folder's
+ * inode can be found in this state. If the creation of generic btree
+ * fails during remount in RW mode, then the generic btree could be
+ * partially created. Such btree cannot be used and the creation
+ * cannot be repeated (SSDFS_INODES_BTREE_CREATION_FAILED state).
+ * Only root folder's inode can be found in this state too. The volume
+ * needs to be unmounted and mounted again to repeat the creation.
+ * New inodes cannot be allocated in both states.
+ */
+enum {
+	SSDFS_INODES_BTREE_UNKNOWN_STATE,
+	SSDFS_INODES_BTREE_CREATION_DEFERRED,
+	SSDFS_INODES_BTREE_CREATION_FAILED,
+	SSDFS_INODES_BTREE_CREATED,
+	SSDFS_INODES_BTREE_STATE_MAX
 };
 
 /*
@@ -153,6 +181,7 @@ void ssdfs_free_inodes_range_init(struct ssdfs_inodes_btree_range *range);
  * Inodes btree API
  */
 int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi);
+int ssdfs_inodes_btree_finish_deferred_creation(struct ssdfs_fs_info *fsi);
 void ssdfs_inodes_btree_destroy(struct ssdfs_fs_info *fsi);
 int ssdfs_inodes_btree_flush(struct ssdfs_inodes_btree_info *tree);
 

@@ -97,19 +97,6 @@ void ssdfs_seg_bmap_check_memory_leaks(void)
 #endif /* CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING */
 }
 
-extern const bool detect_clean_seg[U8_MAX + 1];
-extern const bool detect_data_using_seg[U8_MAX + 1];
-extern const bool detect_data_using_invalidated_seg[U8_MAX + 1];
-extern const bool detect_lnode_using_seg[U8_MAX + 1];
-extern const bool detect_hnode_using_seg[U8_MAX + 1];
-extern const bool detect_idxnode_using_seg[U8_MAX + 1];
-extern const bool detect_used_seg[U8_MAX + 1];
-extern const bool detect_pre_dirty_seg[U8_MAX + 1];
-extern const bool detect_dirty_seg[U8_MAX + 1];
-extern const bool detect_bad_seg[U8_MAX + 1];
-extern const bool detect_clean_using_mask[U8_MAX + 1];
-extern const bool detect_used_dirty_mask[U8_MAX + 1];
-
 /*
  * ssdfs_segbmap_get_fragment_desc() - get fragment descriptor by index
  * @segbmap: pointer on segment bitmap object
@@ -141,7 +128,7 @@ ssdfs_segbmap_get_fragment_desc(struct ssdfs_segment_bmap *segbmap,
 
 		result = xa_store(&segbmap->desc_array,
 				  fragment_index, desc,
-				  GFP_KERNEL);
+				  GFP_NOFS);
 		if (xa_is_err(result)) {
 			err = xa_err(result);
 			SSDFS_ERR("fail to store fragment descriptor: "

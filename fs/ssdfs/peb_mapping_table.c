@@ -889,7 +889,11 @@ void ssdfs_maptbl_destroy_fragment(struct ssdfs_fs_info *fsi, u32 index)
 
 	state = atomic_read(&ptr->state);
 
-	if (state == SSDFS_MAPTBL_FRAG_DIRTY)
+	if (state == SSDFS_MAPTBL_FRAG_DIRTY &&
+	    ssdfs_can_discard_dirty_metadata(fsi)) {
+		/* dirty state will be never flushed */
+		ssdfs_folio_array_clear_all_dirty_folios(&ptr->array);
+	} else if (state == SSDFS_MAPTBL_FRAG_DIRTY)
 		SSDFS_WARN("fragment %u is dirty\n", index);
 	else if (state == SSDFS_MAPTBL_FRAG_INIT_FAILED) {
 		SSDFS_DBG("fragment %u init was failed\n", index);
@@ -8434,7 +8438,7 @@ int __ssdfs_maptbl_try_map_leb2peb(struct ssdfs_peb_mapping_table *tbl,
 		goto finish_folio_processing;
 	}
 
-	pebs_count = le32_to_cpu(hdr->pebs_count);
+	pebs_count = le16_to_cpu(hdr->pebs_count);
 
 	if (pebs_count == 0 || pebs_count > stripe_pebs_count) {
 		err = -EIO;
@@ -11470,6 +11474,15 @@ finish_erase_reserved_peb:
  * @last_log_time: last log creation time
  *
  * This method tries to check that PEB contains a snapshot.
+ *
+ * The method is called by PEB flush thread. The snapshots btree's
+ * flush holds the tree's lock while it waits for the PEB flush
+ * threads to write the tree's nodes. So, the method cannot search
+ * in the snapshots tree. If the tree has no items, then PEB cannot
+ * contain any snapshot. Otherwise, PEB is considered as containing
+ * a snapshot and the snapshots btree thread checks the PEB2time
+ * pair later (after adding it): the PEB will be released if
+ * there is no snapshot in the range [@peb_create_time, @last_log_time].
  */
 static
 bool is_ssdfs_peb_contains_snapshot(struct ssdfs_fs_info *fsi,
@@ -11478,10 +11491,6 @@ bool is_ssdfs_peb_contains_snapshot(struct ssdfs_fs_info *fsi,
 				    u64 last_log_time)
 {
 	struct ssdfs_snapshots_btree_info *tree;
-	struct ssdfs_btree_search *search = NULL;
-	struct ssdfs_timestamp_range range;
-	bool is_contains_snapshot = false;
-	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!fsi);
@@ -11510,56 +11519,15 @@ bool is_ssdfs_peb_contains_snapshot(struct ssdfs_fs_info *fsi,
 	}
 
 	tree = fsi->snapshots.tree;
-
-	search = ssdfs_btree_search_alloc();
-	if (!search) {
-		err = -ENOMEM;
-		SSDFS_ERR("fail to allocate btree search object\n");
-		goto finish_search_snapshots_range;
-	}
-
-	range.start = peb_create_time;
-	range.end = last_log_time;
-
-	ssdfs_btree_search_init(search);
-	err = ssdfs_snapshots_btree_check_range(tree, &range, search);
-	if (err == -ENODATA) {
-		err = 0;
-		is_contains_snapshot = false;
-#ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("unable to find snapshot: "
-			  "start_timestamp %llu, end_timestamp %llu\n",
-			  peb_create_time, last_log_time);
-#endif /* CONFIG_SSDFS_DEBUG */
-	} else if (err == -EAGAIN) {
-		err = 0;
-		is_contains_snapshot = true;
-#ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("snapshots have been found: "
-			  "start_timestamp %llu, end_timestamp %llu\n",
-			  peb_create_time, last_log_time);
-#endif /* CONFIG_SSDFS_DEBUG */
-	} else if (unlikely(err)) {
-		SSDFS_WARN("fail to find snapshot: "
-			  "start_timestamp %llu, end_timestamp %llu, "
-			  "err %d\n",
-			  peb_create_time, last_log_time, err);
-	} else {
-		is_contains_snapshot = true;
-#ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("snapshots have been found: "
-			  "start_timestamp %llu, end_timestamp %llu\n",
-			  peb_create_time, last_log_time);
-#endif /* CONFIG_SSDFS_DEBUG */
-	}
-
-finish_search_snapshots_range:
-	ssdfs_btree_search_free(search);
-
-	if (unlikely(err))
+	if (!tree)
 		return false;
 
-	return is_contains_snapshot;
+	if (atomic64_read(&tree->snapshots_count) == 0) {
+		/* snapshots tree is empty */
+		return false;
+	}
+
+	return true;
 }
 
 /*
@@ -11841,7 +11809,6 @@ int ssdfs_maptbl_exclude_migration_peb(struct ssdfs_fs_info *fsi,
 
 	if (peb_contains_snapshot) {
 		struct ssdfs_peb_timestamps peb2time;
-		struct ssdfs_btree_search *search = NULL;
 
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("set snapshot state: "
@@ -11876,18 +11843,14 @@ int ssdfs_maptbl_exclude_migration_peb(struct ssdfs_fs_info *fsi,
 		peb2time.create_time = peb_create_time;
 		peb2time.last_log_time = last_log_time;
 
-		search = ssdfs_btree_search_alloc();
-		if (!search) {
-			err = -ENOMEM;
-			SSDFS_ERR("fail to allocate btree search object\n");
-			goto finish_fragment_change;
-		}
-
-		ssdfs_btree_search_init(search);
-		err = ssdfs_snapshots_btree_add_peb2time(snap_tree, &peb2time,
-							 search);
-		ssdfs_btree_search_free(search);
-
+		/*
+		 * PEB flush thread cannot wait for the snapshots
+		 * btree's lock (the btree's flush could wait for
+		 * this thread). The snapshots btree thread adds
+		 * the PEB2time pair.
+		 */
+		err = ssdfs_snapshots_btree_queue_add_peb2time(snap_tree,
+							       &peb2time);
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to add peb2time: "
 				  "peb_id %llu, peb_create_time %llu, "

@@ -1490,7 +1490,23 @@ int ssdfs_peb_create_log(struct ssdfs_peb_info *pebi)
 			chain_hdr->magic = SSDFS_CHAIN_HDR_MAGIC;
 
 			options = &si->fsi->metadata_options;
-			compr_type = options->blk2off_tbl.compression;
+
+			/*
+			 * Snapshot the configuration of offsets table.
+			 * The whole log is built with this configuration
+			 * even if tunefs changes it while the log is open.
+			 */
+			log->blk2off_flags = READ_ONCE(options->blk2off_tbl.flags);
+			log->blk2off_compression =
+				READ_ONCE(options->blk2off_tbl.compression);
+			compr_type = log->blk2off_compression;
+
+			err = ssdfs_peb_prepare_blk_desc_compr_buffer(pebi);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to allocate flush buffer: "
+					  "err %d\n", err);
+				goto finish_log_create;
+			}
 
 			switch (compr_type) {
 			case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
@@ -1648,7 +1664,7 @@ int ssdfs_peb_grow_log_area(struct ssdfs_peb_info *pebi, int area_type,
 	area_folios = &area->array;
 
 	if (area_type == SSDFS_LOG_BLK_DESC_AREA) {
-		is_compressed = fsi->metadata_options.blk2off_tbl.flags &
+		is_compressed = pebi->current_log.blk2off_flags &
 					SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION;
 		if (is_compressed)
 			write_offset = area->compressed_offset;
@@ -3283,7 +3299,7 @@ int ssdfs_peb_store_area_block_table(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	fsi = pebi->pebc->parent_si->fsi;
-	is_compressed = fsi->metadata_options.blk2off_tbl.flags &
+	is_compressed = pebi->current_log.blk2off_flags &
 				SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION;
 
 	area = &pebi->current_log.area[area_type];
@@ -3468,7 +3484,7 @@ int ssdfs_peb_allocate_area_block_table(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	fsi = pebi->pebc->parent_si->fsi;
-	is_compressed = fsi->metadata_options.blk2off_tbl.flags &
+	is_compressed = pebi->current_log.blk2off_flags &
 				SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION;
 
 	area = &pebi->current_log.area[area_type];
@@ -4598,7 +4614,7 @@ bool need_reserve_free_space(struct ssdfs_peb_info *pebi,
 
 	switch (area_type) {
 	case SSDFS_LOG_BLK_DESC_AREA:
-		flags = fsi->metadata_options.blk2off_tbl.flags;
+		flags = pebi->current_log.blk2off_flags;
 		if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION) {
 			/*
 			 * continue logic
@@ -4696,7 +4712,7 @@ int ssdfs_peb_reserve_block_descriptor(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	fsi = pebi->pebc->parent_si->fsi;
-	flags = fsi->metadata_options.blk2off_tbl.flags;
+	flags = pebi->current_log.blk2off_flags;
 
 	metadata = &pebi->current_log.area[area_type].metadata;
 	table = &metadata->area.blk_desc.table;
@@ -5122,7 +5138,7 @@ int ssdfs_peb_write_block_descriptor(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	fsi = pebi->pebc->parent_si->fsi;
-	flags = fsi->metadata_options.blk2off_tbl.flags;
+	flags = pebi->current_log.blk2off_flags;
 
 	area = &pebi->current_log.area[area_type];
 	metadata = &area->metadata;
@@ -5367,7 +5383,7 @@ int ssdfs_peb_compress_blk_desc_fragment_in_place(struct ssdfs_peb_info *pebi,
 		return -ERANGE;
 	}
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (pebi->current_log.blk2off_compression) {
 	case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
 		compr_type = SSDFS_COMPR_NONE;
 		break;
@@ -5765,7 +5781,7 @@ int ssdfs_peb_compress_blk_desc_fragment_in_buffer(struct ssdfs_peb_info *pebi,
 		}
 	}
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (pebi->current_log.blk2off_compression) {
 	case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
 		compr_type = SSDFS_COMPR_NONE;
 		break;
@@ -6059,7 +6075,7 @@ int ssdfs_peb_store_compressed_block_descriptor(struct ssdfs_peb_info *pebi,
 	chain_hdr = &area->metadata.area.blk_desc.table.chain_hdr;
 	fragments_count = le16_to_cpu(chain_hdr->fragments_count);
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (pebi->current_log.blk2off_compression) {
 	case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
 		fragment_type = SSDFS_DATA_BLK_DESC;
 		break;
@@ -6571,7 +6587,7 @@ int ssdfs_peb_store_block_descriptor(struct ssdfs_peb_info *pebi,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	fsi = pebi->pebc->parent_si->fsi;
-	flags = fsi->metadata_options.blk2off_tbl.flags;
+	flags = pebi->current_log.blk2off_flags;
 
 	if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION) {
 		err = ssdfs_peb_store_compressed_block_descriptor(pebi, req,
@@ -9889,12 +9905,12 @@ int __ssdfs_prepare_move_flush_request(struct ssdfs_peb_info *pebi,
 			u64 diff;
 
 #ifdef CONFIG_SSDFS_DEBUG
-			BUG_ON(len <= cpu_to_le32(new_extent.len));
+			BUG_ON(len <= new_extent.len);
 			SSDFS_DBG("len1 %u, len2 %u\n",
-				  len, cpu_to_le32(new_extent.len));
+				  len, new_extent.len);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-			diff = len - cpu_to_le32(new_extent.len);
+			diff = len - new_extent.len;
 
 			spin_lock(&fsi->volume_state_lock);
 			mem_pages = SSDFS_MEM_PAGES_PER_LOGICAL_BLOCK(fsi);
@@ -10235,7 +10251,7 @@ int ssdfs_zone_move_extent(struct ssdfs_peb_info *pebi,
 		return err;
 	}
 
-	req->result.processed_blks += migration.extent.len;
+	req->result.processed_blks += le32_to_cpu(migration.extent.len);
 
 	return 0;
 
@@ -10881,9 +10897,9 @@ int ssdfs_peb_move_extent(struct ssdfs_peb_info *pebi,
 	BUG_ON(req->place.start.seg_id != pebi->pebc->parent_si->seg_id);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	extent.seg_id = req->place.start.seg_id;
-	extent.logical_blk = req->place.start.blk_index;
-	extent.len = req->place.len;
+	extent.seg_id = cpu_to_le64(req->place.start.seg_id);
+	extent.logical_blk = cpu_to_le32(req->place.start.blk_index);
+	extent.len = cpu_to_le32(req->place.len);
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("invalidate the extent: "
@@ -13717,7 +13733,7 @@ int ssdfs_peb_copy_area_pages_into_cache(struct ssdfs_peb_info *pebi,
 
 	switch (area_type) {
 	case SSDFS_LOG_BLK_DESC_AREA:
-		flags = fsi->metadata_options.blk2off_tbl.flags;
+		flags = pebi->current_log.blk2off_flags;
 		if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION)
 			area_write_offset = area->compressed_offset;
 		else
@@ -13738,12 +13754,12 @@ int ssdfs_peb_copy_area_pages_into_cache(struct ssdfs_peb_info *pebi,
 
 	if (area->has_metadata) {
 		void *kaddr;
-		u8 compression = fsi->metadata_options.blk2off_tbl.compression;
+		u8 compression = pebi->current_log.blk2off_compression;
 		u16 metadata_flags = SSDFS_CRC32;
 
 		switch (area_type) {
 		case SSDFS_LOG_BLK_DESC_AREA:
-			flags = fsi->metadata_options.blk2off_tbl.flags;
+			flags = pebi->current_log.blk2off_flags;
 			if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION) {
 				switch (compression) {
 				case SSDFS_BLK2OFF_TBL_ZLIB_COMPR_TYPE:
@@ -14344,7 +14360,7 @@ int ssdfs_peb_store_blk_desc_table(struct ssdfs_peb_info *pebi,
 	area = &pebi->current_log.area[area_type];
 	chain_hdr = &area->metadata.area.blk_desc.table.chain_hdr;
 	buf = &area->metadata.area.blk_desc.flush_buf;
-	flags = fsi->metadata_options.blk2off_tbl.flags;
+	flags = pebi->current_log.blk2off_flags;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("seg %llu, peb %llu, current_log.start_block %u, "
@@ -19720,7 +19736,14 @@ int ssdfs_process_read_only_state(struct ssdfs_peb_container *pebc)
 			err = -EFAULT;
 			goto finish_method;
 		} else {
-			state = ssdfs_peb_get_current_log_state(pebc);
+			/*
+			 * PEB container is locked already and @pebi
+			 * is the current PEB. Don't use
+			 * ssdfs_peb_get_current_log_state() here
+			 * because it tries to lock the PEB container
+			 * again (deadlock on migration_lock).
+			 */
+			state = atomic_read(&pebi->current_log.state);
 			if (state <= SSDFS_LOG_UNKNOWN ||
 			    state >= SSDFS_LOG_STATE_MAX) {
 				err = -ERANGE;
@@ -25222,7 +25245,8 @@ next_partial_step:
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
 		if (is_ssdfs_segment_blk_bmap_dirty(&pebc->parent_si->blk_bmap,
-						    pebc->peb_index)) {
+						    pebc->peb_index) &&
+		    !ssdfs_can_discard_dirty_metadata(pebc->parent_si->fsi)) {
 			SSDFS_WARN("block bitmap is dirty: "
 				   "seg_id %llu, peb_index %u, "
 				   "have_flush_requests %#x\n",

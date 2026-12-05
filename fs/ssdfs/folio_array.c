@@ -385,7 +385,7 @@ int ssdfs_folio_array_add_folio(struct ssdfs_folio_array *array,
 	BUG_ON(folio_ref_count(folio) != 2);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	err = xa_insert(&array->xa, folio_index, folio, GFP_KERNEL);
+	err = xa_insert(&array->xa, folio_index, folio, GFP_NOFS);
 	if (err == -EBUSY) {
 		err = -EEXIST;
 		SSDFS_ERR("folio %lu is allocated already\n",

@@ -19,6 +19,7 @@
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/slab.h>
+#include <linux/uuid.h>
 #include <linux/folio_batch.h>
 #include <linux/time.h>
 #include <linux/time64.h>
@@ -162,6 +163,7 @@ int ssdfs_snapshots_btree_create(struct ssdfs_fs_info *fsi)
 	 * the continuation of converting process here.
 	 */
 	atomic64_set(&ptr->deleted_snapshots, 1);
+	atomic64_set(&ptr->last_create_time, 0);
 
 	init_waitqueue_head(&ptr->wait_queue);
 	ssdfs_snapshot_reqs_queue_init(&ptr->requests.queue);
@@ -340,6 +342,8 @@ int ssdfs_snapshots_btree_find(struct ssdfs_snapshots_btree_info *tree,
 				struct ssdfs_snapshot_id *id,
 				struct ssdfs_btree_search *search)
 {
+	int err;
+
 	size_t len;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -375,7 +379,11 @@ int ssdfs_snapshots_btree_find(struct ssdfs_snapshots_btree_info *tree,
 		search->request.count = 1;
 	}
 
-	return ssdfs_btree_find_item(&tree->generic_tree, search);
+	down_read(&tree->lock);
+	err = ssdfs_btree_find_item(&tree->generic_tree, search);
+	up_read(&tree->lock);
+
+	return err;
 }
 
 /*
@@ -397,6 +405,8 @@ int ssdfs_snapshots_btree_find_range(struct ssdfs_snapshots_btree_info *tree,
 				     struct ssdfs_timestamp_range *range,
 				     struct ssdfs_btree_search *search)
 {
+	int err;
+
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!tree || !range || !search);
 
@@ -414,7 +424,28 @@ int ssdfs_snapshots_btree_find_range(struct ssdfs_snapshots_btree_info *tree,
 		search->request.end.hash = range->end;
 	}
 
-	return ssdfs_btree_find_range(&tree->generic_tree, search);
+	down_read(&tree->lock);
+	err = ssdfs_btree_find_range(&tree->generic_tree, search);
+	up_read(&tree->lock);
+
+	return err;
+}
+
+/* prepare the search object for the check of snapshots range */
+static
+void ssdfs_snapshots_btree_prepare_check_range(struct ssdfs_timestamp_range *range,
+					       struct ssdfs_btree_search *search)
+{
+	search->request.type = SSDFS_BTREE_SEARCH_FIND_RANGE;
+
+	if (need_initialize_snapshots_btree_search(NULL, range, search)) {
+		ssdfs_btree_search_init(search);
+		search->request.type = SSDFS_BTREE_SEARCH_FIND_RANGE;
+		search->request.flags = SSDFS_BTREE_SEARCH_HAS_VALID_HASH_RANGE |
+					SSDFS_BTREE_SEARCH_DONT_EXTRACT_RECORD;
+		search->request.start.hash = range->start;
+		search->request.end.hash = range->end;
+	}
 }
 
 /*
@@ -437,6 +468,8 @@ int ssdfs_snapshots_btree_check_range(struct ssdfs_snapshots_btree_info *tree,
 				      struct ssdfs_timestamp_range *range,
 				      struct ssdfs_btree_search *search)
 {
+	int err;
+
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!tree || !range || !search);
 
@@ -444,18 +477,13 @@ int ssdfs_snapshots_btree_check_range(struct ssdfs_snapshots_btree_info *tree,
 		  tree, range->start, range->end, search);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	search->request.type = SSDFS_BTREE_SEARCH_FIND_RANGE;
+	ssdfs_snapshots_btree_prepare_check_range(range, search);
 
-	if (need_initialize_snapshots_btree_search(NULL, range, search)) {
-		ssdfs_btree_search_init(search);
-		search->request.type = SSDFS_BTREE_SEARCH_FIND_RANGE;
-		search->request.flags = SSDFS_BTREE_SEARCH_HAS_VALID_HASH_RANGE |
-					SSDFS_BTREE_SEARCH_DONT_EXTRACT_RECORD;
-		search->request.start.hash = range->start;
-		search->request.end.hash = range->end;
-	}
+	down_read(&tree->lock);
+	err = ssdfs_btree_find_range(&tree->generic_tree, search);
+	up_read(&tree->lock);
 
-	return ssdfs_btree_find_range(&tree->generic_tree, search);
+	return err;
 }
 
 /*
@@ -497,7 +525,10 @@ int ssdfs_snapshots_tree_find_leaf_node(struct ssdfs_snapshots_btree_info *tree,
 		search->request.count = 1;
 	}
 
+	down_read(&tree->lock);
 	err = ssdfs_btree_find_item(&tree->generic_tree, search);
+	up_read(&tree->lock);
+
 	if (err == -ENODATA) {
 		switch (search->result.state) {
 		case SSDFS_BTREE_SEARCH_POSSIBLE_PLACE_FOUND:
@@ -518,6 +549,13 @@ int ssdfs_snapshots_tree_find_leaf_node(struct ssdfs_snapshots_btree_info *tree,
 		case SSDFS_BTREE_SEARCH_FOUND_INDEX_NODE_DESC:
 			/* expected state */
 			err = 0;
+			break;
+
+		case SSDFS_BTREE_SEARCH_NODE_DESC_EMPTY:
+		case SSDFS_BTREE_SEARCH_ROOT_NODE_DESC:
+			/* tree has no leaf nodes */
+			err = -ENODATA;
+			SSDFS_DBG("snapshots tree is empty\n");
 			break;
 
 		default:
@@ -550,7 +588,6 @@ int ssdfs_snapshots_tree_get_start_hash(struct ssdfs_snapshots_btree_info *tree,
 					u64 *start_hash)
 {
 	struct ssdfs_btree_node *node;
-	u64 snapshots_count;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -575,16 +612,6 @@ int ssdfs_snapshots_tree_get_start_hash(struct ssdfs_snapshots_btree_info *tree,
 		return -ERANGE;
 	};
 
-	snapshots_count = atomic64_read(&tree->snapshots_count);
-
-	if (snapshots_count < 0) {
-		SSDFS_WARN("invalid snapshots count: "
-			   "snapshots_count %llu\n",
-			   snapshots_count);
-		return -ERANGE;
-	} else if (snapshots_count == 0)
-		return -ENOENT;
-
 	down_read(&tree->lock);
 
 	err = ssdfs_btree_radix_tree_find(&tree->generic_tree,
@@ -601,13 +628,16 @@ int ssdfs_snapshots_tree_get_start_hash(struct ssdfs_snapshots_btree_info *tree,
 	}
 
 	down_read(&node->header_lock);
-	*start_hash = node->index_area.start_hash;
+	if (node->index_area.index_count == 0)
+		err = -ENOENT;
+	else
+		*start_hash = node->index_area.start_hash;
 	up_read(&node->header_lock);
 
 finish_get_start_hash:
 	up_read(&tree->lock);
 
-	if (*start_hash >= U64_MAX) {
+	if (!err && *start_hash >= U64_MAX) {
 		/* warn about invalid hash code */
 		SSDFS_WARN("hash_code is invalid\n");
 	}
@@ -905,6 +935,12 @@ int ssdfs_prepare_snapshot_info(struct ssdfs_snapshots_btree_info *tree,
 	memset(desc, 0, sizeof(struct ssdfs_snapshot));
 
 	desc->magic = cpu_to_le16(SSDFS_SNAPSHOT_RECORD_MAGIC);
+	desc->flags = snr->snapshot_flags & SSDFS_SNAPSHOT_CREATED_BY_RULE;
+
+	if (!memchr_inv(snr->info.uuid, 0, SSDFS_UUID_SIZE)) {
+		/* snapshot has to be identified by unique UUID */
+		generate_random_uuid(snr->info.uuid);
+	}
 
 	ssdfs_memcpy(desc->uuid, 0, SSDFS_UUID_SIZE,
 		     snr->info.uuid, 0, SSDFS_UUID_SIZE,
@@ -977,6 +1013,31 @@ int ssdfs_prepare_snapshot_info(struct ssdfs_snapshots_btree_info *tree,
 }
 
 /*
+ * ssdfs_snapshots_tree_unique_timestamp() - get unique creation timestamp
+ * @tree: snapshots tree
+ *
+ * The (create_time, ino) pair is the key of snapshot in the tree.
+ * The current timestamp has coarse granularity. As a result, several
+ * snapshots of the same object requested at once could receive
+ * the identical keys. This method guarantees that every snapshot
+ * receives strictly increasing creation timestamp.
+ */
+static
+u64 ssdfs_snapshots_tree_unique_timestamp(struct ssdfs_snapshots_btree_info *tree)
+{
+	u64 cur_time = ssdfs_current_timestamp();
+	u64 last_time = atomic64_read(&tree->last_create_time);
+	u64 new_time;
+
+	do {
+		new_time = max_t(u64, cur_time, last_time + 1);
+	} while (!atomic64_try_cmpxchg(&tree->last_create_time,
+					(s64 *)&last_time, new_time));
+
+	return new_time;
+}
+
+/*
  * ssdfs_snapshots_btree_add() - add snapshot info into the tree
  * @tree: pointer on snapshots btree object
  * @snr: snapshot request
@@ -1012,7 +1073,7 @@ int ssdfs_snapshots_btree_add(struct ssdfs_snapshots_btree_info *tree,
 		  tree, snr, search);
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
-	create_time = ssdfs_current_timestamp();
+	create_time = ssdfs_snapshots_tree_unique_timestamp(tree);
 	create_cno = ssdfs_current_cno(tree->fsi->sb);
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1043,7 +1104,7 @@ int ssdfs_snapshots_btree_add(struct ssdfs_snapshots_btree_info *tree,
 		return -ERANGE;
 	};
 
-	down_read(&tree->lock);
+	down_write(&tree->lock);
 
 	err = ssdfs_btree_find_item(&tree->generic_tree, search);
 	if (err == -ENODATA) {
@@ -1116,7 +1177,7 @@ int ssdfs_snapshots_btree_add(struct ssdfs_snapshots_btree_info *tree,
 	}
 
 finish_add_snapshot:
-	up_read(&tree->lock);
+	up_write(&tree->lock);
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
 	SSDFS_ERR("finished\n");
@@ -1369,7 +1430,8 @@ int ssdfs_add_peb2time_into_set(struct ssdfs_peb_timestamps *peb2time,
 				return -EEXIST;
 			}
 
-			if (le64_to_cpu(pair->last_log_time) < last_log_time) {
+			/* pairs are sorted by last log time */
+			if (le64_to_cpu(pair->last_log_time) > last_log_time) {
 #ifdef CONFIG_SSDFS_DEBUG
 				SSDFS_DBG("found pair: (index %d, peb_id %llu, "
 					  "last_log_time %llu), "
@@ -1386,7 +1448,7 @@ int ssdfs_add_peb2time_into_set(struct ssdfs_peb_timestamps *peb2time,
 		if (i < set->pairs_count) {
 			size_t len;
 
-			len = SSDFS_PEB2TIME_ARRAY_CAPACITY - set->pairs_count;
+			len = set->pairs_count - i;
 			len *= pair_size;
 
 			if (len == 0 || len >= array_size) {
@@ -1404,9 +1466,9 @@ int ssdfs_add_peb2time_into_set(struct ssdfs_peb_timestamps *peb2time,
 		set->pairs_count++;
 	}
 
-	search->request.start.hash = le64_to_cpu(set->create_time);
-	pair = &set->array[set->pairs_count - 1];
-	search->request.end.hash = le64_to_cpu(pair->last_log_time);
+	/* the set is placed by its sorting key */
+	search->request.start.hash = ssdfs_get_peb2time_set_key(set);
+	search->request.end.hash = search->request.start.hash;
 	search->request.count = 1;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1416,6 +1478,243 @@ int ssdfs_add_peb2time_into_set(struct ssdfs_peb_timestamps *peb2time,
 		  search->request.end.hash,
 		  search->request.count);
 #endif /* CONFIG_SSDFS_DEBUG */
+
+	return 0;
+}
+
+static
+int ssdfs_snapshots_btree_node_get_item(struct ssdfs_btree_node *node,
+				struct ssdfs_btree_node_items_area *area,
+				u16 item_index,
+				union ssdfs_snapshot_item *item);
+static
+int ssdfs_find_peb2time_position(struct ssdfs_btree_node *node,
+				 struct ssdfs_btree_node_items_area *area,
+				 struct ssdfs_btree_search *search);
+
+/*
+ * ssdfs_find_mergeable_peb2time_set() - find set for merging the PEB
+ * @tree: pointer on snapshots btree object
+ * @peb2time: PEB2time pair
+ * @search: search object (result of the failed search)
+ * @set: found PEB2time set [out]
+ *
+ * The new PEB2time pair can be added into the set that is located
+ * directly before the position of the new set in the same node
+ * (the position is defined by ssdfs_find_peb2time_position() because
+ * the start_index of the failed search is not the exact position).
+ * The set cannot be the first item of the node because the starting
+ * hash of the node is used by the parent's index. Then, sorting
+ * key of the set grows up to @peb2time->last_log_time and the order
+ * of items is kept because no items exist between the set and
+ * the found position. The set can include PEBs with creation time
+ * that is bigger or equal to the creation time of the first PEB
+ * in the set.
+ *
+ * RETURN:
+ * [success] - the set can be used for merging.
+ * [failure] - error code:
+ *
+ * %-ENOENT     - no set for merging.
+ * %-EEXIST     - the PEB exists in the set.
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_find_mergeable_peb2time_set(struct ssdfs_snapshots_btree_info *tree,
+				      struct ssdfs_peb_timestamps *peb2time,
+				      struct ssdfs_btree_search *search,
+				      struct ssdfs_peb2time_set *set)
+{
+	struct ssdfs_btree_node *node;
+	struct ssdfs_btree_node_items_area area;
+	union ssdfs_snapshot_item item;
+	u16 item_index;
+	u16 set_index;
+	int i;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree || !peb2time || !search || !set);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	switch (search->result.state) {
+	case SSDFS_BTREE_SEARCH_POSSIBLE_PLACE_FOUND:
+	case SSDFS_BTREE_SEARCH_OUT_OF_RANGE:
+		/* position is inside or after the end of the node */
+		break;
+
+	default:
+		return -ENOENT;
+	}
+
+	node = search->node.child;
+	if (!node)
+		return -ENOENT;
+
+	down_read(&node->full_lock);
+	down_read(&node->header_lock);
+
+	ssdfs_memcpy(&area, 0, sizeof(struct ssdfs_btree_node_items_area),
+		     &node->items_area,
+		     0, sizeof(struct ssdfs_btree_node_items_area),
+		     sizeof(struct ssdfs_btree_node_items_area));
+
+	if (area.items_count == 0 || area.items_count == U16_MAX) {
+		err = -ENOENT;
+		goto finish_check;
+	}
+
+	/* request.end.hash is the last log time of the PEB */
+	err = ssdfs_find_peb2time_position(node, &area, search);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to find position: err %d\n", err);
+		goto finish_check;
+	}
+
+	/* position of the new set */
+	item_index = search->result.start_index;
+
+	if (item_index == 0 || item_index > area.items_count) {
+		err = -ENOENT;
+		goto finish_check;
+	}
+
+	/* the set located directly before the position of the new set */
+	set_index = item_index - 1;
+
+	if (set_index == 0) {
+		/*
+		 * The first item of the node cannot be changed:
+		 * the starting hash of the node would be changed.
+		 */
+		err = -ENOENT;
+		goto finish_check;
+	}
+
+	err = ssdfs_snapshots_btree_node_get_item(node, &area,
+						  set_index, &item);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to get item: index %u, err %d\n",
+			  set_index, err);
+		goto finish_check;
+	}
+
+finish_check:
+	up_read(&node->header_lock);
+	up_read(&node->full_lock);
+
+	if (err)
+		return err;
+
+	if (!is_item_peb2time_record(&item))
+		return -ENOENT;
+
+	if (item.peb2time.pairs_count == 0 ||
+	    item.peb2time.pairs_count > SSDFS_PEB2TIME_ARRAY_CAPACITY) {
+		SSDFS_ERR("corrupted set: pairs_count %u\n",
+			  item.peb2time.pairs_count);
+		return -ERANGE;
+	}
+
+	for (i = 0; i < item.peb2time.pairs_count; i++) {
+		if (le64_to_cpu(item.peb2time.array[i].peb_id) ==
+							peb2time->peb_id)
+			return -EEXIST;
+	}
+
+	if (item.peb2time.pairs_count >= SSDFS_PEB2TIME_ARRAY_CAPACITY)
+		return -ENOENT;
+
+	if (le64_to_cpu(item.peb2time.create_time) > peb2time->create_time)
+		return -ENOENT;
+
+	if (ssdfs_get_peb2time_set_key(&item.peb2time) >
+						peb2time->last_log_time) {
+		SSDFS_ERR("invalid position: set_key %llx, last_log_time %llx\n",
+			  ssdfs_get_peb2time_set_key(&item.peb2time),
+			  peb2time->last_log_time);
+		return -ERANGE;
+	}
+
+	ssdfs_memcpy(set, 0, sizeof(struct ssdfs_peb2time_set),
+		     &item.peb2time, 0, sizeof(struct ssdfs_peb2time_set),
+		     sizeof(struct ssdfs_peb2time_set));
+
+	return 0;
+}
+
+/*
+ * ssdfs_merge_peb2time_into_set() - add PEB2time pair into existing set
+ * @tree: pointer on snapshots btree object
+ * @peb2time: PEB2time pair
+ * @set: existing set for merging
+ * @search: search object
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_merge_peb2time_into_set(struct ssdfs_snapshots_btree_info *tree,
+				  struct ssdfs_peb_timestamps *peb2time,
+				  struct ssdfs_peb2time_set *set,
+				  struct ssdfs_btree_search *search)
+{
+	struct ssdfs_peb_timestamps first;
+	u64 set_key = ssdfs_get_peb2time_set_key(set);
+	int err;
+
+	/* find the set by its first PEB */
+	first.peb_id = le64_to_cpu(set->array[0].peb_id);
+	first.create_time = le64_to_cpu(set->create_time);
+	first.last_log_time = le64_to_cpu(set->array[0].last_log_time);
+
+	ssdfs_btree_search_init(search);
+	search->request.type = SSDFS_BTREE_SEARCH_FIND_ITEM;
+	search->request.flags = SSDFS_BTREE_SEARCH_HAS_VALID_HASH_RANGE |
+				SSDFS_BTREE_SEARCH_HAS_PEB2TIME_PAIR;
+	search->request.start.hash = set_key;
+	search->request.start.peb2time = &first;
+	search->request.end.hash = set_key;
+	search->request.end.peb2time = &first;
+	search->request.count = 1;
+
+	err = ssdfs_btree_find_item(&tree->generic_tree, search);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to find the set: "
+			  "set_key %llx, peb_id %llu, err %d\n",
+			  set_key, first.peb_id, err);
+		return err == -ENODATA ? -ERANGE : err;
+	}
+
+	err = ssdfs_add_peb2time_into_set(peb2time, search);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to add PEB into set: "
+			  "peb_id %llu, err %d\n",
+			  peb2time->peb_id, err);
+		return err;
+	}
+
+	/*
+	 * The changing item is found by the current sorting key.
+	 * The new key of the set is defined by the item itself.
+	 */
+	search->request.type = SSDFS_BTREE_SEARCH_CHANGE_ITEM;
+	search->request.start.hash = set_key;
+	search->request.end.hash = set_key;
+	search->request.start.peb2time = peb2time;
+	search->request.end.peb2time = peb2time;
+	search->request.count = 1;
+
+	err = ssdfs_btree_change_item(&tree->generic_tree, search);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to change PEB2time set: "
+			  "set_key %llx, err %d\n",
+			  set_key, err);
+		return err;
+	}
 
 	return 0;
 }
@@ -1440,6 +1739,7 @@ int ssdfs_snapshots_btree_add_peb2time(struct ssdfs_snapshots_btree_info *tree,
 					struct ssdfs_peb_timestamps *peb2time,
 					struct ssdfs_btree_search *search)
 {
+	struct ssdfs_peb2time_set set;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1458,7 +1758,11 @@ int ssdfs_snapshots_btree_add_peb2time(struct ssdfs_snapshots_btree_info *tree,
 	search->request.type = SSDFS_BTREE_SEARCH_ADD_ITEM;
 	search->request.flags = SSDFS_BTREE_SEARCH_HAS_VALID_HASH_RANGE |
 				SSDFS_BTREE_SEARCH_HAS_PEB2TIME_PAIR;
-	search->request.start.hash = peb2time->create_time;
+	/*
+	 * The new PEB2time set is placed after all snapshots
+	 * that were created before the last log of the PEB.
+	 */
+	search->request.start.hash = peb2time->last_log_time;
 	search->request.start.peb2time = peb2time;
 	search->request.end.hash = peb2time->last_log_time;
 	search->request.end.peb2time = peb2time;
@@ -1508,21 +1812,51 @@ int ssdfs_snapshots_btree_add_peb2time(struct ssdfs_snapshots_btree_info *tree,
 			goto finish_add_peb2time;
 		}
 
-		if (search->result.raw_buf.state !=
-					SSDFS_BTREE_SEARCH_INLINE_BUFFER) {
-			err = -ERANGE;
-			SSDFS_ERR("invalid buf_state %#x\n",
-				  search->result.raw_buf.state);
+		ssdfs_debug_btree_search_object(search);
+
+		err = ssdfs_find_mergeable_peb2time_set(tree, peb2time,
+							search, &set);
+		if (err == -EEXIST) {
+			goto finish_add_peb2time;
+		} else if (!err) {
+			ssdfs_btree_search_forget_parent_node(search);
+			ssdfs_btree_search_forget_child_node(search);
+
+			err = ssdfs_merge_peb2time_into_set(tree, peb2time,
+							    &set, search);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to merge PEB into set: "
+					  "peb_id %llu, err %d\n",
+					  peb2time->peb_id, err);
+				goto finish_add_peb2time;
+			}
+
+			atomic_set(&tree->state, SSDFS_SNAPSHOTS_BTREE_DIRTY);
+			ssdfs_btree_search_forget_parent_node(search);
+			ssdfs_btree_search_forget_child_node(search);
+			goto finish_add_peb2time;
+		} else if (err != -ENOENT) {
+			SSDFS_ERR("fail to find set for merging: err %d\n",
+				  err);
 			goto finish_add_peb2time;
 		}
 
-		ssdfs_debug_btree_search_object(search);
+		err = 0;
 
+		/* it prepares the inline buffer for the new item */
 		err = ssdfs_prepare_empty_peb2time_set(search);
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to prepare empty fork: "
 				  "err %d\n",
 				  err);
+			goto finish_add_peb2time;
+		}
+
+		if (search->result.raw_buf.state !=
+					SSDFS_BTREE_SEARCH_INLINE_BUFFER) {
+			err = -ERANGE;
+			SSDFS_ERR("invalid buf_state %#x\n",
+				  search->result.raw_buf.state);
 			goto finish_add_peb2time;
 		}
 
@@ -1839,6 +2173,12 @@ int ssdfs_snapshots_btree_change(struct ssdfs_snapshots_btree_info *tree,
 		return err;
 	}
 
+	if (snr->create_time != U64_MAX) {
+		/* exact key of the snapshot has been resolved */
+		time_range.start = snr->create_time;
+		time_range.end = snr->create_time;
+	}
+
 	id.timestamp = time_range.start;
 	id.uuid = snr->info.uuid;
 	id.name = snr->info.name;
@@ -1873,7 +2213,7 @@ int ssdfs_snapshots_btree_change(struct ssdfs_snapshots_btree_info *tree,
 		search->request.count = 1;
 	}
 
-	down_read(&tree->lock);
+	down_write(&tree->lock);
 
 	err = ssdfs_btree_find_item(&tree->generic_tree, search);
 	if (unlikely(err)) {
@@ -1919,7 +2259,7 @@ int ssdfs_snapshots_btree_change(struct ssdfs_snapshots_btree_info *tree,
 	ssdfs_btree_search_forget_child_node(search);
 
 finish_change_snapshot:
-	up_read(&tree->lock);
+	up_write(&tree->lock);
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
 	SSDFS_ERR("finished\n");
@@ -1994,6 +2334,12 @@ int ssdfs_snapshots_btree_delete(struct ssdfs_snapshots_btree_info *tree,
 		return err;
 	}
 
+	if (snr->create_time != U64_MAX) {
+		/* exact key of the snapshot has been resolved */
+		time_range.start = snr->create_time;
+		time_range.end = snr->create_time;
+	}
+
 	id.timestamp = time_range.start;
 	id.uuid = snr->info.uuid;
 	id.name = snr->info.name;
@@ -2028,7 +2374,7 @@ int ssdfs_snapshots_btree_delete(struct ssdfs_snapshots_btree_info *tree,
 		search->request.count = 1;
 	}
 
-	down_read(&tree->lock);
+	down_write(&tree->lock);
 
 	err = ssdfs_btree_find_item(&tree->generic_tree, search);
 	if (unlikely(err)) {
@@ -2106,7 +2452,8 @@ int ssdfs_snapshots_btree_delete(struct ssdfs_snapshots_btree_info *tree,
 	snapshots_count = atomic64_read(&tree->snapshots_count);
 
 	if (snapshots_count == 0) {
-		err = -ENOENT;
+		/* snapshot has been deleted successfully */
+		err = 0;
 		SSDFS_DBG("tree is empty now\n");
 		goto finish_delete_snapshot;
 	} else if (snapshots_count < 0) {
@@ -2118,7 +2465,7 @@ int ssdfs_snapshots_btree_delete(struct ssdfs_snapshots_btree_info *tree,
 	}
 
 finish_delete_snapshot:
-	up_read(&tree->lock);
+	up_write(&tree->lock);
 
 	wake_up_all(&tree->wait_queue);
 
@@ -2244,10 +2591,29 @@ int ssdfs_delete_peb2time_from_set(struct ssdfs_peb_timestamps *peb2time,
 			}
 		}
 
-		if (i > 0 && i < set->pairs_count) {
+		if (i >= set->pairs_count) {
+			SSDFS_ERR("PEB2time pair is absent: peb_id %llu\n",
+				  peb_id);
+			return -ENOENT;
+		}
+
+		if (i == (set->pairs_count - 1) && set->pairs_count > 1) {
+			/*
+			 * The last pair defines the sorting key of the set.
+			 * The PEBs of the set are released in the order of
+			 * last log time (the snapshots range of every next
+			 * pair includes the range of the previous one).
+			 */
+			SSDFS_ERR("unexpected deletion of the last pair: "
+				  "peb_id %llu, pairs_count %u\n",
+				  peb_id, set->pairs_count);
+			return -ERANGE;
+		}
+
+		if (i < (set->pairs_count - 1)) {
 			size_t len;
 
-			len = SSDFS_PEB2TIME_ARRAY_CAPACITY - set->pairs_count;
+			len = set->pairs_count - i - 1;
 			len *= pair_size;
 
 			if (len == 0 || len >= array_size) {
@@ -2255,7 +2621,7 @@ int ssdfs_delete_peb2time_from_set(struct ssdfs_peb_timestamps *peb2time,
 				return -ERANGE;
 			}
 
-			memmove(&set->array[i - 1], &set->array[i], len);
+			memmove(&set->array[i], &set->array[i + 1], len);
 		}
 
 		set->pairs_count--;
@@ -2268,13 +2634,16 @@ int ssdfs_delete_peb2time_from_set(struct ssdfs_peb_timestamps *peb2time,
 		err = -ENODATA;
 	}
 
-	return 0;
+	return err;
 }
 
 /*
  * ssdfs_snapshots_btree_delete_peb2time() - delete PEB2time pair from the tree
  * @tree: snapshots tree
  * @peb2time: PEB2time pair
+ * @set_key: key of the PEB2time set in the tree (last log time of
+ *           the set's last pair); the pair's own last log time can be
+ *           smaller, so the set cannot be found by @peb2time
  * @search: search object
  *
  * This method tries to delete PEB2time pair from the tree.
@@ -2290,6 +2659,7 @@ int ssdfs_delete_peb2time_from_set(struct ssdfs_peb_timestamps *peb2time,
 int
 ssdfs_snapshots_btree_delete_peb2time(struct ssdfs_snapshots_btree_info *tree,
 					struct ssdfs_peb_timestamps *peb2time,
+					u64 set_key,
 					struct ssdfs_btree_search *search)
 {
 	struct ssdfs_fs_info *fsi;
@@ -2329,9 +2699,10 @@ ssdfs_snapshots_btree_delete_peb2time(struct ssdfs_snapshots_btree_info *tree,
 	search->request.type = SSDFS_BTREE_SEARCH_DELETE_ITEM;
 	search->request.flags = SSDFS_BTREE_SEARCH_HAS_VALID_HASH_RANGE |
 				SSDFS_BTREE_SEARCH_HAS_PEB2TIME_PAIR;
-	search->request.start.hash = peb2time->create_time;
+	/* the set is found by its sorting key */
+	search->request.start.hash = set_key;
 	search->request.start.peb2time = peb2time;
-	search->request.end.hash = peb2time->last_log_time;
+	search->request.end.hash = set_key;
 	search->request.end.peb2time = peb2time;
 	search->request.count = 1;
 
@@ -2432,7 +2803,11 @@ ssdfs_snapshots_btree_delete_peb2time(struct ssdfs_snapshots_btree_info *tree,
 	snapshots_count = atomic64_read(&tree->snapshots_count);
 
 	if (snapshots_count == 0) {
-		err = -ENOENT;
+		/*
+		 * The last PEB2time set has been deleted.
+		 * It is the expected result of releasing
+		 * the last PEB when all snapshots are deleted.
+		 */
 		SSDFS_DBG("tree is empty now\n");
 		goto finish_delete_peb2time_pair;
 	} else if (snapshots_count < 0) {
@@ -4294,11 +4669,13 @@ void ssdfs_get_snapshot_hash_range(void *kaddr,
  * This method tries to check the found snapshot.
  *
  * RETURN:
- * [success]
+ * [success] - @found_index contains the index of the found snapshot.
+ *             If the item is not a snapshot (PEB2time set) or the snapshot
+ *             doesn't match the request, @found_index is U16_MAX and
+ *             the search continues with the next item.
  * [failure] - error code:
  *
  * %-ERANGE     - corrupted snapshot.
- * %-EAGAIN     - continue the search.
  * %-ENODATA    - possible place was found.
  */
 static
@@ -4333,8 +4710,8 @@ int ssdfs_check_found_snapshot(struct ssdfs_fs_info *fsi,
 	*found_index = U16_MAX;
 
 	if (!is_item_snapshot(kaddr)) {
-		SSDFS_DBG("item is not snapshot\n");
-		return -EAGAIN;
+		/* PEB2time set: skip it and continue to search */
+		return 0;
 	}
 
 	snapshot = (struct ssdfs_snapshot *)kaddr;
@@ -4482,6 +4859,9 @@ void ssdfs_get_peb2time_hash_range(void *kaddr,
  * @search: search object
  *
  * This method tries to check @peb2time for the @search request.
+ * The request contains the sorting key of the requested set.
+ * The set is found if it has the same sorting key and
+ * it contains the requested PEB.
  *
  * RETURN:
  * [success]
@@ -4497,10 +4877,11 @@ int __ssdfs_check_peb2time_for_request(struct ssdfs_fs_info *fsi,
 					struct ssdfs_peb2time_set *peb2time,
 					struct ssdfs_btree_search *search)
 {
-	u64 found_create_time;
-	u64 found_last_log_time;
-	u64 req_create_time;
-	u64 req_last_log_time;
+	u64 req_key;
+	u64 set_key;
+	u64 peb_id;
+	u8 pairs_count;
+	int i;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -4528,30 +4909,37 @@ int __ssdfs_check_peb2time_for_request(struct ssdfs_fs_info *fsi,
 		!search->request.end.peb2time);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	req_create_time = search->request.start.peb2time->create_time;
-	req_last_log_time = search->request.end.peb2time->last_log_time;
-
-	ssdfs_get_peb2time_hash_range(peb2time,
-					&found_create_time,
-					&found_last_log_time);
+	req_key = search->request.end.hash;
+	peb_id = search->request.start.peb2time->peb_id;
+	set_key = ssdfs_get_peb2time_set_key(peb2time);
 
 #ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("req_create_time %llx, req_last_log_time %llx, "
-		  "found_create_time %llx, found_last_log_time %llx\n",
-		  req_create_time, req_last_log_time,
-		  found_create_time, found_last_log_time);
+	SSDFS_DBG("req_key %llx, peb_id %llu, set_key %llx\n",
+		  req_key, peb_id, set_key);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	if (req_last_log_time < found_create_time) {
+	if (set_key > req_key) {
 		err = -ENODATA;
 		goto finish_check_peb2time;
-	} else if (req_create_time > found_last_log_time) {
+	} else if (set_key < req_key) {
 		/* continue the search */
 		err = -EAGAIN;
 		goto finish_check_peb2time;
-	} else {
-		/* create_time is inside [start_hash, end_hash] */
 	}
+
+	pairs_count = min_t(u8, peb2time->pairs_count,
+			    SSDFS_PEB2TIME_ARRAY_CAPACITY);
+
+	for (i = 0; i < pairs_count; i++) {
+		if (le64_to_cpu(peb2time->array[i].peb_id) == peb_id) {
+			/* requested set has been found */
+			err = 0;
+			goto finish_check_peb2time;
+		}
+	}
+
+	/* another set with the same key: continue the search */
+	err = -EAGAIN;
 
 finish_check_peb2time:
 	return err;
@@ -4622,12 +5010,16 @@ int ssdfs_check_peb2time_for_request(struct ssdfs_fs_info *fsi,
  * This method tries to check the found PEB2time set.
  *
  * RETURN:
- * [success]
+ * [success] - @found_index contains the index of the found PEB2time set.
+ *             If the item is a snapshot created not later than
+ *             the requested key or the PEB2time set doesn't match
+ *             the request, @found_index is U16_MAX and the search
+ *             continues with the next item.
  * [failure] - error code:
  *
  * %-ERANGE     - corrupted PEB2time set.
- * %-EAGAIN     - continue the search.
- * %-ENODATA    - possible place was found.
+ * %-ENODATA    - possible place was found (including a snapshot
+ *                created later than the requested key).
  */
 static
 int ssdfs_check_found_peb2time(struct ssdfs_fs_info *fsi,
@@ -4654,9 +5046,42 @@ int ssdfs_check_found_peb2time(struct ssdfs_fs_info *fsi,
 	*end_hash = U64_MAX;
 	*found_index = U16_MAX;
 
-	if (!is_item_peb2time_record(kaddr)) {
-		SSDFS_DBG("item is not PEB2time set\n");
-		return -EAGAIN;
+	if (is_item_snapshot(kaddr)) {
+		struct ssdfs_snapshot *snapshot = kaddr;
+
+		/*
+		 * PEB2time set is located after all snapshots
+		 * with creation time not bigger than set's key.
+		 */
+		if (le64_to_cpu(snapshot->create_time) <=
+						search->request.end.hash) {
+			/* continue to search */
+			return 0;
+		}
+
+		search->result.state =
+			SSDFS_BTREE_SEARCH_POSSIBLE_PLACE_FOUND;
+		search->result.err = -ENODATA;
+		search->result.start_index = item_index;
+		search->result.count = 1;
+
+		switch (search->request.type) {
+		case SSDFS_BTREE_SEARCH_ADD_ITEM:
+		case SSDFS_BTREE_SEARCH_ADD_RANGE:
+		case SSDFS_BTREE_SEARCH_CHANGE_ITEM:
+			/* do nothing */
+			break;
+
+		default:
+			ssdfs_btree_search_free_result_buf(search);
+			break;
+		}
+
+		return -ENODATA;
+	} else if (!is_item_peb2time_record(kaddr)) {
+		SSDFS_ERR("corrupted record: magic %#x\n",
+			  le16_to_cpu(((struct ssdfs_snapshot *)kaddr)->magic));
+		return -ERANGE;
 	}
 
 	peb2time = (struct ssdfs_peb2time_set *)kaddr;
@@ -4699,7 +5124,7 @@ int ssdfs_check_found_peb2time(struct ssdfs_fs_info *fsi,
 		err = 0;
 		*found_index = U16_MAX;
 	} else if (unlikely(err)) {
-		SSDFS_ERR("fail to check snapshot: err %d\n",
+		SSDFS_ERR("fail to check PEB2time set: err %d\n",
 			  err);
 	} else {
 		*found_index = item_index;
@@ -4830,8 +5255,6 @@ int ssdfs_prepare_peb2time_buffer(struct ssdfs_btree_search *search,
 				   u16 items_count,
 				   size_t item_size)
 {
-	u64 req_create_time;
-	u64 req_last_log_time;
 	u16 found_peb2time_sets = 0;
 	size_t buf_size = sizeof(struct ssdfs_peb2time_set);
 	int err;
@@ -4847,21 +5270,11 @@ int ssdfs_prepare_peb2time_buffer(struct ssdfs_btree_search *search,
 
 	ssdfs_btree_search_free_result_buf(search);
 
-	req_create_time = search->request.start.peb2time->create_time;
-	req_last_log_time = search->request.end.peb2time->last_log_time;
-
-	if (start_hash == req_create_time && req_last_log_time == end_hash) {
-		/* use inline buffer */
-		found_peb2time_sets = 1;
-	} else {
-		/* use external buffer */
-		if (found_index >= items_count) {
-			SSDFS_ERR("found_index %u >= items_count %u\n",
-				  found_index, items_count);
-			return -ERANGE;
-		}
-		found_peb2time_sets = items_count - found_index;
-	}
+	/*
+	 * PEB2time request looks for one set with
+	 * the requested sorting key and PEB.
+	 */
+	found_peb2time_sets = 1;
 
 	if (found_peb2time_sets == 1) {
 		search->result.raw_buf.state =
@@ -5104,6 +5517,9 @@ int ssdfs_extract_found_peb2time(struct ssdfs_fs_info *fsi,
 	if (err == -ENODATA) {
 		SSDFS_DBG("current peb2time set is out of requested range\n");
 		return err;
+	} else if (err == -EAGAIN) {
+		/* it is not the requested set */
+		return 0;
 	} else if (unlikely(err)) {
 		SSDFS_ERR("fail to check peb2time set: err %d\n",
 			  err);
@@ -5675,10 +6091,13 @@ int is_requested_snapshot_position_correct(struct ssdfs_snapshot *snapshot,
 			else
 				direction = SSDFS_CORRECT_POSITION;
 		} else {
-			SSDFS_ERR("invalid request: "
-				  "req_flags %#x\n",
-				  req_flags);
-			return SSDFS_CHECK_POSITION_FAILURE;
+			/*
+			 * The request defines the range by hashes only
+			 * (for example, the generic btree moves the items
+			 * range between nodes). The creation time is unique,
+			 * so the hash identifies the snapshot.
+			 */
+			direction = SSDFS_CORRECT_POSITION;
 		}
 
 		if (direction != SSDFS_CORRECT_POSITION)
@@ -5747,7 +6166,8 @@ int is_requested_peb2time_position_correct(struct ssdfs_peb2time_set *peb2time,
 	BUG_ON(!peb2time || !search);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	create_time = le64_to_cpu(peb2time->create_time);
+	/* sorting key of the set */
+	create_time = ssdfs_get_peb2time_set_key(peb2time);
 	req_flags = search->request.flags;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -5837,6 +6257,11 @@ int is_requested_position_correct(struct ssdfs_btree_node *node,
 			item_index = area->items_count - 1;
 
 		search->result.start_index = item_index;
+	}
+
+	if (area->items_count == 0) {
+		/* empty node: any position is correct for insertion */
+		return SSDFS_CORRECT_POSITION;
 	}
 
 	err = ssdfs_snapshots_btree_node_get_item(node, area,
@@ -5981,7 +6406,8 @@ int ssdfs_check_peb2time_from_left(struct ssdfs_peb2time_set *peb2time,
 	BUG_ON(!is_item_peb2time_record(peb2time));
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	create_time = le64_to_cpu(peb2time->create_time);
+	/* sorting key of the set */
+	create_time = ssdfs_get_peb2time_set_key(peb2time);
 	req_flags = search->request.flags;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -6243,7 +6669,8 @@ int ssdfs_check_peb2time_from_right(struct ssdfs_peb2time_set *peb2time,
 	BUG_ON(!is_item_peb2time_record(peb2time));
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	create_time = le64_to_cpu(peb2time->create_time);
+	/* sorting key of the set */
+	create_time = ssdfs_get_peb2time_set_key(peb2time);
 	req_flags = search->request.flags;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -6528,8 +6955,11 @@ int ssdfs_correct_lookup_table(struct ssdfs_btree_node *node,
 				lookup_table[lookup_index] =
 					item.snapshot.create_time;
 			} else if (is_item_peb2time_record(&item)) {
+				u64 set_key =
+				    ssdfs_get_peb2time_set_key(&item.peb2time);
+
 				lookup_table[lookup_index] =
-					item.peb2time.create_time;
+						cpu_to_le64(set_key);
 			} else {
 				SSDFS_ERR("corrupted record: magic %#x\n",
 					  le16_to_cpu(item.magic));
@@ -6594,9 +7024,11 @@ void ssdfs_show_snapshot_items(struct ssdfs_btree_node *node,
 				  le64_to_cpu(item.snapshot.create_time));
 		} else if (is_item_peb2time_record(&item)) {
 			SSDFS_ERR("PEB2TIME: index %d, "
-				  "create_time %llx, pairs_count %u\n",
+				  "create_time %llx, key %llx, "
+				  "pairs_count %u\n",
 				  i,
 				  le64_to_cpu(item.peb2time.create_time),
+				  ssdfs_get_peb2time_set_key(&item.peb2time),
 				  item.peb2time.pairs_count);
 		} else {
 			SSDFS_ERR("corrupted record: magic %#x\n",
@@ -6604,6 +7036,69 @@ void ssdfs_show_snapshot_items(struct ssdfs_btree_node *node,
 			return;
 		}
 	}
+}
+
+/*
+ * ssdfs_find_peb2time_position() - find position of PEB2time set
+ * @node: pointer on node object
+ * @area: items area descriptor
+ * @search: search object
+ *
+ * This method finds the position of a new PEB2time set in the node:
+ * the set is placed before the first item with the sorting key
+ * bigger than the set's key. The items of the node are sorted by
+ * ssdfs_get_snapshot_item_key(), so the position is found by binary search.
+ *
+ * RETURN:
+ * [success] - search->result.start_index contains the position.
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_find_peb2time_position(struct ssdfs_btree_node *node,
+				 struct ssdfs_btree_node_items_area *area,
+				 struct ssdfs_btree_search *search)
+{
+	union ssdfs_snapshot_item item;
+	u64 key = search->request.end.hash;
+	int lower = 0;
+	int upper = area->items_count;
+	int middle;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!node || !area || !search);
+	BUG_ON(!rwsem_is_locked(&node->full_lock));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	while (lower < upper) {
+		middle = lower + (upper - lower) / 2;
+
+		err = ssdfs_snapshots_btree_node_get_item(node, area,
+							  (u16)middle,
+							  &item);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to extract the snapshot item: "
+				  "item_index %d, err %d\n",
+				  middle, err);
+			return err;
+		}
+
+		if (ssdfs_get_snapshot_item_key(&item) > key)
+			upper = middle;
+		else
+			lower = middle + 1;
+	}
+
+	search->result.start_index = (u16)lower;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("node_id %u, key %llx, position %d\n",
+		  node->node_id, key, lower);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return 0;
 }
 
 /*
@@ -6768,8 +7263,20 @@ int __ssdfs_snapshots_btree_node_insert(struct ssdfs_btree_node *node,
 	down_write(&node->full_lock);
 	down_write(&node->header_lock);
 
-	direction = is_requested_position_correct(node, &items_area,
-						  search);
+	if (is_peb2time_record_requested(search)) {
+		err = ssdfs_find_peb2time_position(node, &items_area, search);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to find position of PEB2time set: "
+				  "err %d\n", err);
+			goto finish_detect_affected_items;
+		}
+
+		direction = SSDFS_CORRECT_POSITION;
+	} else {
+		direction = is_requested_position_correct(node, &items_area,
+							  search);
+	}
+
 	switch (direction) {
 	case SSDFS_CORRECT_POSITION:
 		/* do nothing */
@@ -6838,8 +7345,11 @@ int __ssdfs_snapshots_btree_node_insert(struct ssdfs_btree_node *node,
 			ino = le64_to_cpu(item.snapshot.ino);
 			cur_hash = le64_to_cpu(item.snapshot.create_time);
 
-			if (cur_hash <= start_hash &&
-			    ino < search->request.start.ino) {
+			/* items are sorted by (create_time, ino) */
+			if (cur_hash < start_hash ||
+			    (cur_hash == start_hash &&
+			     (is_peb2time_record_requested(search) ||
+			      ino < search->request.start.ino))) {
 				/*
 				 * expected state
 				 */
@@ -6856,9 +7366,15 @@ int __ssdfs_snapshots_btree_node_insert(struct ssdfs_btree_node *node,
 				goto finish_detect_affected_items;
 			}
 		} else if (is_item_peb2time_record(&item)) {
-			cur_hash = le64_to_cpu(item.peb2time.create_time);
+			cur_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 
-			if (cur_hash <= start_hash) {
+			/*
+			 * The snapshot with the same time as set's key
+			 * is located before the set.
+			 */
+			if (cur_hash < start_hash ||
+			    (cur_hash == start_hash &&
+			     is_peb2time_record_requested(search))) {
 				/*
 				 * expected state
 				 */
@@ -6897,8 +7413,11 @@ int __ssdfs_snapshots_btree_node_insert(struct ssdfs_btree_node *node,
 			ino = le64_to_cpu(item.snapshot.ino);
 			cur_hash = le64_to_cpu(item.snapshot.create_time);
 
-			if (end_hash <= cur_hash &&
-			    search->request.end.ino < ino) {
+			/* items are sorted by (create_time, ino) */
+			if (end_hash < cur_hash ||
+			    (end_hash == cur_hash &&
+			     !is_peb2time_record_requested(search) &&
+			     search->request.end.ino < ino)) {
 				/*
 				 * expected state
 				 */
@@ -6915,9 +7434,11 @@ int __ssdfs_snapshots_btree_node_insert(struct ssdfs_btree_node *node,
 				goto finish_detect_affected_items;
 			}
 		} else if (is_item_peb2time_record(&item)) {
-			cur_hash = le64_to_cpu(item.peb2time.create_time);
+			cur_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 
-			if (end_hash <= cur_hash) {
+			if (end_hash < cur_hash ||
+			    (end_hash == cur_hash &&
+			     !is_peb2time_record_requested(search))) {
 				/*
 				 * expected state
 				 */
@@ -7025,7 +7546,7 @@ finish_detect_affected_items:
 	if (is_item_snapshot(&item))
 		start_hash = le64_to_cpu(item.snapshot.create_time);
 	else if (is_item_peb2time_record(&item))
-		start_hash = le64_to_cpu(item.peb2time.create_time);
+		start_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 	else
 		start_hash = U64_MAX;
 
@@ -7042,7 +7563,7 @@ finish_detect_affected_items:
 	if (is_item_snapshot(&item))
 		end_hash = le64_to_cpu(item.snapshot.create_time);
 	else if (is_item_peb2time_record(&item))
-		end_hash = le64_to_cpu(item.peb2time.create_time);
+		end_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 	else
 		end_hash = U64_MAX;
 
@@ -7480,7 +8001,7 @@ int ssdfs_change_item_only(struct ssdfs_btree_node *node,
 		if (is_item_snapshot(&item))
 			start_hash = le64_to_cpu(item.snapshot.create_time);
 		else if (is_item_peb2time_record(&item))
-			start_hash = le64_to_cpu(item.peb2time.create_time);
+			start_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 		else
 			BUG();
 	}
@@ -7498,7 +8019,7 @@ int ssdfs_change_item_only(struct ssdfs_btree_node *node,
 		if (is_item_snapshot(&item))
 			end_hash = le64_to_cpu(item.snapshot.create_time);
 		else if (is_item_peb2time_record(&item))
-			end_hash = le64_to_cpu(item.peb2time.create_time);
+			end_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 		else
 			BUG();
 	} else if ((item_index + range_len) > node->items_area.items_count) {
@@ -8425,7 +8946,7 @@ finish_detect_affected_items:
 		if (is_item_snapshot(&item))
 			start_hash = le64_to_cpu(item.snapshot.create_time);
 		else if (is_item_peb2time_record(&item))
-			start_hash = le64_to_cpu(item.peb2time.create_time);
+			start_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 		else
 			BUG();
 
@@ -8441,7 +8962,7 @@ finish_detect_affected_items:
 		if (is_item_snapshot(&item))
 			end_hash = le64_to_cpu(item.snapshot.create_time);
 		else if (is_item_peb2time_record(&item))
-			end_hash = le64_to_cpu(item.peb2time.create_time);
+			end_hash = ssdfs_get_peb2time_set_key(&item.peb2time);
 		else
 			BUG();
 	}
@@ -8811,25 +9332,31 @@ int ssdfs_snapshots_btree_node_extract_range(struct ssdfs_btree_node *node,
 			SSDFS_BTREE_SEARCH_HAS_VALID_COUNT;
 	item = (union ssdfs_snapshot_item *)search->result.raw_buf.place.ptr;
 
-	if (is_item_snapshot(&item)) {
+	if (is_item_snapshot(item)) {
 		search->request.start.hash =
 			le64_to_cpu(item->snapshot.create_time);
-	} else if (is_item_peb2time_record(&item)) {
+	} else if (is_item_peb2time_record(item)) {
 		search->request.start.hash =
-			le64_to_cpu(item->peb2time.create_time);
-	} else
-		BUG();
+			ssdfs_get_peb2time_set_key(&item->peb2time);
+	} else {
+		SSDFS_ERR("corrupted record: magic %#x\n",
+			  le16_to_cpu(item->snapshot.magic));
+		return -EFAULT;
+	}
 
 	item += search->result.count - 1;
 
-	if (is_item_snapshot(&item)) {
+	if (is_item_snapshot(item)) {
 		search->request.end.hash =
 			le64_to_cpu(item->snapshot.create_time);
-	} else if (is_item_peb2time_record(&item)) {
+	} else if (is_item_peb2time_record(item)) {
 		search->request.end.hash =
-			le64_to_cpu(item->peb2time.create_time);
-	} else
-		BUG();
+			ssdfs_get_peb2time_set_key(&item->peb2time);
+	} else {
+		SSDFS_ERR("corrupted record: magic %#x\n",
+			  le16_to_cpu(item->snapshot.magic));
+		return -EFAULT;
+	}
 
 	search->request.count = count;
 

@@ -86,6 +86,7 @@ extern struct ssdfs_compressor *ssdfs_compressors[SSDFS_COMPR_TYPES_CNT];
 int ssdfs_register_compressor(struct ssdfs_compressor *);
 int ssdfs_unregister_compressor(struct ssdfs_compressor *);
 bool ssdfs_can_compress_data(struct page *page, unsigned data_size);
+bool ssdfs_is_compression_type_supported(int type);
 int ssdfs_compress(int type, unsigned char *data_in, unsigned char *cdata_out,
 		    size_t *srclen, size_t *destlen);
 int ssdfs_decompress(int type, unsigned char *cdata_in, unsigned char *data_out,

@@ -76,12 +76,25 @@ int ssdfs_shared_dict_pre_fetch_nodes(struct ssdfs_shared_dict_btree_info *tree,
 		  tree, ptr);
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	/*
+	 * ssdfs_shared_dict_btree_init() queues the pre-fetch requests
+	 * under the lock: the whole set of requests is in the queue.
+	 */
+	down_write(&tree->lock);
+
 	do {
 		err = ssdfs_names_queue_remove_first(&ptr->queue, &ni);
 		if (err == -ENODATA) {
 			if (initialized_nodes == 0) {
-				SSDFS_WARN("empty queue\n");
-				return err;
+				/*
+				 * Not expected: the initialization
+				 * queues at least one request.
+				 * Finish the initialization anyway:
+				 * the nodes will be read on demand.
+				 */
+				SSDFS_WARN("no nodes' pre-fetch requests\n");
+				err = 0;
+				goto finish_init;
 			} else {
 				/* finish initialization */
 				err = 0;
@@ -112,7 +125,6 @@ int ssdfs_shared_dict_pre_fetch_nodes(struct ssdfs_shared_dict_btree_info *tree,
 
 		hash = le64_to_cpu(ni->desc.index.hash);
 
-		down_write(&tree->lock);
 		down_write(&tree->generic_tree.lock);
 
 		err = ssdfs_btree_radix_tree_find(&tree->generic_tree,
@@ -139,7 +151,6 @@ int ssdfs_shared_dict_pre_fetch_nodes(struct ssdfs_shared_dict_btree_info *tree,
 
 finish_read_child_node:
 		up_write(&tree->generic_tree.lock);
-		up_write(&tree->lock);
 
 		ssdfs_name_info_free(ni);
 		ni = NULL;
@@ -151,16 +162,38 @@ finish_read_child_node:
 	} while (req_type == SSDFS_INIT_SHDICT_NODE);
 
 finish_init:
+	up_write(&tree->lock);
+
 	return err;
 }
 
 #define SHDICT_PTR(tree) \
 	((struct ssdfs_shared_dict_btree_info *)(tree))
+
+/*
+ * is_shdict_pre_fetch_needed() - check that nodes' pre-fetch is needed
+ *
+ * The tree under initialization needs the nodes' pre-fetch:
+ * only the thread moves the tree from SSDFS_SHDICT_BTREE_UNDER_INIT
+ * into SSDFS_SHDICT_BTREE_INITIALIZED state (after the pre-fetch).
+ * The name lookups and additions wait for the end of initialization.
+ * The pre-fetch requests are queued by ssdfs_shared_dict_btree_init(),
+ * but the state (not the queue) defines that the pre-fetch has
+ * to be done: so, the initialization finishes in any case.
+ */
+static inline
+bool is_shdict_pre_fetch_needed(struct ssdfs_shared_dict_btree_info *tree)
+{
+	return atomic_read(&tree->state) == SSDFS_SHDICT_BTREE_UNDER_INIT;
+}
 #define SHDICT_THREAD_WAKE_CONDITION(tree) \
 	(kthread_should_stop() || \
-	 has_queue_unprocessed_names(SHDICT_PTR(tree)))
-#define SHDICT_THREAD_RDONLY_WAKE_CONDITION() \
-	(kthread_should_stop())
+	 has_queue_unprocessed_names(SHDICT_PTR(tree)) || \
+	 is_shdict_pre_fetch_needed(SHDICT_PTR(tree)))
+#define SHDICT_THREAD_RDONLY_WAKE_CONDITION(tree) \
+	(kthread_should_stop() || \
+	 !sb_rdonly(SHDICT_PTR(tree)->generic_tree.fsi->sb) || \
+	 is_shdict_pre_fetch_needed(SHDICT_PTR(tree)))
 #define SHDICT_FAILED_THREAD_WAKE_CONDITION() \
 	(kthread_should_stop())
 
@@ -216,10 +249,21 @@ finish_thread:
 		return err;
 	}
 
-	if (tree->generic_tree.fsi->sb->s_flags & SB_RDONLY)
-		goto sleep_read_only_shared_dict_thread;
+	if (tree->generic_tree.fsi->sb->s_flags & SB_RDONLY) {
+		/*
+		 * Nodes' pre-fetch is a read-only operation.
+		 * Name lookups wait for the end of initialization.
+		 * So, it has to be done in READ-ONLY state too.
+		 * No name can be added in READ-ONLY state.
+		 */
+		if (is_shdict_pre_fetch_needed(tree))
+			goto try_process_queue;
 
-	if (!has_queue_unprocessed_names(tree))
+		goto sleep_read_only_shared_dict_thread;
+	}
+
+	if (!has_queue_unprocessed_names(tree) &&
+	    !is_shdict_pre_fetch_needed(tree))
 		goto sleep_shared_dict_thread;
 
 try_process_queue:
@@ -361,7 +405,7 @@ sleep_shared_dict_thread:
 
 sleep_read_only_shared_dict_thread:
 	wait_event_interruptible_timeout(*wait_queue,
-					SHDICT_THREAD_RDONLY_WAKE_CONDITION(),
+					SHDICT_THREAD_RDONLY_WAKE_CONDITION(tree),
 					SSDFS_DEFAULT_TIMEOUT);
 	goto repeat;
 

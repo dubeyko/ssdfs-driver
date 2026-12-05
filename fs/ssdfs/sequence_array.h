@@ -18,9 +18,11 @@
 #define SSDFS_SEQUENCE_ARRAY_INVALID_ID		ULONG_MAX
 
 /*
- * Number of tags cannot be bigger than RADIX_TREE_MAX_TAGS
+ * Number of tags cannot be bigger than RADIX_TREE_MAX_TAGS.
+ * The radix tree API takes the tag as unsigned int
+ * (not xa_mark_t of the XArray API).
  */
-#define SSDFS_SEQUENCE_ITEM_DIRTY_TAG		XA_MARK_0
+#define SSDFS_SEQUENCE_ITEM_DIRTY_TAG		(0)
 #define SSDFS_SEQUENCE_MAX_TAGS			RADIX_TREE_MAX_TAGS
 
 /*

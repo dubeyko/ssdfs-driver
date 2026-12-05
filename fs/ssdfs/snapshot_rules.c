@@ -13,6 +13,8 @@
  */
 
 #include <linux/slab.h>
+#include <linux/uuid.h>
+#include <linux/unaligned.h>
 #include <linux/folio_batch.h>
 
 #include "peb_mapping_queue.h"
@@ -257,11 +259,86 @@ void ssdfs_snapshot_rules_folio_batch_release(struct folio_batch *batch)
 	ssdfs_snap_rules_list_folio_batch_release(batch);
 }
 
+/* the max number of snapshots of the rule that never expires */
+#define SSDFS_SNAPSHOT_RULE_NUMBER_MAX	(SSDFS_INFINITE_SNAPSHOTS_NUMBER - 1)
+
+#define SSDFS_HOURS_PER_WEEK	(SSDFS_HOURS_PER_DAY * SSDFS_DAYS_PER_WEEK)
+#define SSDFS_HOURS_PER_MONTH	(SSDFS_HOURS_PER_DAY * SSDFS_DAYS_PER_MONTH)
+#define SSDFS_HOURS_PER_YEAR	(SSDFS_HOURS_PER_DAY * SSDFS_DAYS_PER_YEAR)
+
+/*
+ * ssdfs_snapshot_rule_window() - calculate rolling window of the rule
+ * @rule: snapshot rule
+ *
+ * The rule with SSDFS_INFINITE_SNAPSHOTS_NUMBER threshold keeps
+ * the rolling window of snapshots. The window is the number of
+ * snapshots that the rule creates during the expiration period
+ * with the rule's frequency. The SYNCFS frequency is considered
+ * as HOUR one.
+ *
+ * RETURN: the window's size or zero if snapshots never expire
+ *         (or the window cannot be calculated).
+ */
+static
+u32 ssdfs_snapshot_rule_window(struct ssdfs_snapshot_rule_info *rule)
+{
+	u32 expiration_hours;
+	u32 frequency_hours;
+
+	switch (rule->expiration) {
+	case SSDFS_EXPIRATION_IN_WEEK:
+		expiration_hours = SSDFS_HOURS_PER_WEEK;
+		break;
+
+	case SSDFS_EXPIRATION_IN_MONTH:
+		expiration_hours = SSDFS_HOURS_PER_MONTH;
+		break;
+
+	case SSDFS_EXPIRATION_IN_YEAR:
+		expiration_hours = SSDFS_HOURS_PER_YEAR;
+		break;
+
+	default:
+		/* SSDFS_NEVER_EXPIRED */
+		return 0;
+	}
+
+	switch (rule->frequency) {
+	case SSDFS_SYNCFS_FREQUENCY:
+	case SSDFS_HOUR_FREQUENCY:
+		frequency_hours = 1;
+		break;
+
+	case SSDFS_DAY_FREQUENCY:
+		frequency_hours = SSDFS_HOURS_PER_DAY;
+		break;
+
+	case SSDFS_WEEK_FREQUENCY:
+		frequency_hours = SSDFS_HOURS_PER_WEEK;
+		break;
+
+	case SSDFS_MONTH_FREQUENCY:
+		frequency_hours = SSDFS_HOURS_PER_MONTH;
+		break;
+
+	default:
+		return 0;
+	}
+
+	return max_t(u32, expiration_hours / frequency_hours, 1);
+}
+
 /*
  * is_snapshot_rule_expired() - has snapshot rule being expired
  * @ptr: snapshot rule
  *
  * This function tries to check that snapshot rule has been expired.
+ * The rule expires when the number of created snapshots reaches
+ * the threshold. The rule with SSDFS_INFINITE_SNAPSHOTS_NUMBER
+ * threshold never expires (it keeps the rolling window of snapshots),
+ * except the case when the snapshots never expire: then the rule
+ * expires when the number of created snapshots reaches
+ * SSDFS_SNAPSHOT_RULE_NUMBER_MAX.
  */
 static inline
 bool is_snapshot_rule_expired(struct ssdfs_snapshot_rule_item *ptr)
@@ -275,6 +352,13 @@ bool is_snapshot_rule_expired(struct ssdfs_snapshot_rule_item *ptr)
 
 	snapshots_number = le16_to_cpu(ptr->rule.snapshots_number);
 	snapshots_threshold = le16_to_cpu(ptr->rule.snapshots_threshold);
+
+	if (snapshots_threshold == SSDFS_INFINITE_SNAPSHOTS_NUMBER) {
+		if (ptr->rule.expiration == SSDFS_NEVER_EXPIRED)
+			return snapshots_number >= SSDFS_SNAPSHOT_RULE_NUMBER_MAX;
+
+		return false;
+	}
 
 	return snapshots_number >= snapshots_threshold;
 }
@@ -297,7 +381,7 @@ bool is_time_create_snapshot(struct ssdfs_fs_info *fsi,
 	u64 diff_secs;
 	u64 secs_per_day = (u64)SSDFS_HOURS_PER_DAY * SSDFS_SECS_PER_HOUR;
 	u64 secs_per_week = secs_per_day * SSDFS_DAYS_PER_WEEK;
-	u64 secs_per_month = secs_per_week * SSDFS_WEEKS_PER_MONTH;
+	u64 secs_per_month = secs_per_day * SSDFS_DAYS_PER_MONTH;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!ptr);
@@ -366,6 +450,7 @@ int ssdfs_create_snapshot(struct ssdfs_fs_info *fsi,
 	struct ssdfs_snapshot_request *snr = NULL;
 	u16 snapshots_threshold;
 	u16 snapshots_number;
+	int err;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!ptr);
@@ -374,7 +459,7 @@ int ssdfs_create_snapshot(struct ssdfs_fs_info *fsi,
 	snapshots_threshold = le16_to_cpu(ptr->snapshots_threshold);
 	snapshots_number = le16_to_cpu(ptr->snapshots_number);
 
-	if (snapshots_threshold == U16_MAX || snapshots_number == U16_MAX) {
+	if (snapshots_number == U16_MAX) {
 		SSDFS_ERR("corrupted rule: "
 			  "snapshots_number %u, "
 			  "snapshots_threshold %u\n",
@@ -382,7 +467,9 @@ int ssdfs_create_snapshot(struct ssdfs_fs_info *fsi,
 		return -ERANGE;
 	}
 
-	if (snapshots_number > snapshots_threshold) {
+	if (snapshots_threshold == SSDFS_INFINITE_SNAPSHOTS_NUMBER) {
+		/* rule never expires */
+	} else if (snapshots_number > snapshots_threshold) {
 		SSDFS_ERR("snapshots_number %u > snapshots_threshold %u\n",
 			  snapshots_number, snapshots_threshold);
 		return -ERANGE;
@@ -397,6 +484,21 @@ int ssdfs_create_snapshot(struct ssdfs_fs_info *fsi,
 		return 0;
 	}
 
+	if (snapshots_threshold == SSDFS_INFINITE_SNAPSHOTS_NUMBER) {
+		u32 window = ssdfs_snapshot_rule_window(ptr);
+
+		if (window > 0) {
+			/* delete the oldest snapshots of the rule */
+			err = ssdfs_snapshot_rule_rotate(fsi, ptr, window);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to rotate rule's snapshots: "
+					  "window %u, err %d\n",
+					  window, err);
+				return err;
+			}
+		}
+	}
+
 	snr = ssdfs_snapshot_request_alloc();
 	if (!snr) {
 		SSDFS_ERR("fail to allocate snaphot request\n");
@@ -406,9 +508,18 @@ int ssdfs_create_snapshot(struct ssdfs_fs_info *fsi,
 	snr->operation = SSDFS_CREATE_SNAPSHOT;
 	snr->ino = le64_to_cpu(ptr->ino);
 
-	ssdfs_memcpy(snr->info.uuid, 0, SSDFS_UUID_SIZE,
-		     ptr->uuid, 0, SSDFS_UUID_SIZE,
-		     SSDFS_UUID_SIZE);
+	/*
+	 * Every snapshot is a separate object that is identified
+	 * by its own UUID. The snapshot's UUID starts from the prefix
+	 * of the rule's UUID (it links the snapshot with the rule)
+	 * and the rest is the checkpoint of the snapshot creation.
+	 * The rule creates a snapshot only if the checkpoint has been
+	 * changed since the last snapshot, so the UUID is unique.
+	 */
+	memcpy(snr->info.uuid, ptr->uuid, SSDFS_SNAPSHOT_RULE_UUID_PREFIX_LEN);
+	put_unaligned_be64(ssdfs_current_cno(fsi->sb),
+			   snr->info.uuid + SSDFS_SNAPSHOT_RULE_UUID_PREFIX_LEN);
+	snr->snapshot_flags = SSDFS_SNAPSHOT_CREATED_BY_RULE;
 	ssdfs_memcpy(snr->info.name, 0, SSDFS_MAX_SNAPSHOT_NAME_LEN,
 		     ptr->name, 0, SSDFS_MAX_SNAP_RULE_NAME_LEN,
 		     SSDFS_MAX_SNAPSHOT_NAME_LEN);
@@ -515,7 +626,15 @@ try_next_rule:
 		if (!err) {
 			ptr = list_entry(this, struct ssdfs_snapshot_rule_item,
 					 list);
-			le16_add_cpu(&ptr->rule.snapshots_number, 1);
+			/*
+			 * The counter of the rule with infinite
+			 * threshold saturates (U16_MAX means
+			 * corrupted rule).
+			 */
+			if (le16_to_cpu(ptr->rule.snapshots_number) <
+					SSDFS_SNAPSHOT_RULE_NUMBER_MAX) {
+				le16_add_cpu(&ptr->rule.snapshots_number, 1);
+			}
 			ptr->rule.last_snapshot_cno =
 				cpu_to_le64(ssdfs_current_cno(fsi->sb));
 		}
@@ -621,9 +740,18 @@ int ssdfs_modify_snapshot_rule(struct ssdfs_fs_info *fsi,
 		if (is_ssdfs_snapshot_frequency_correct(snr->info.frequency))
 			ptr->rule.frequency = (u8)snr->info.frequency;
 
-		if (snr->info.snapshots_threshold < U16_MAX) {
+		/*
+		 * SSDFS_UNDEFINED_SNAPSHOTS_NUMBER means that
+		 * the threshold should not be changed.
+		 */
+		if (snr->info.snapshots_threshold !=
+					SSDFS_UNDEFINED_SNAPSHOTS_NUMBER) {
+			u32 threshold = min_t(u32,
+					      snr->info.snapshots_threshold,
+					      SSDFS_INFINITE_SNAPSHOTS_NUMBER);
+
 			ptr->rule.snapshots_threshold =
-				cpu_to_le16((u16)snr->info.snapshots_threshold);
+					cpu_to_le16((u16)threshold);
 		}
 
 		err = 0;

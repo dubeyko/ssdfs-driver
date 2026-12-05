@@ -403,6 +403,12 @@ static int ssdfs_mtd_write_folio(struct super_block *sb, loff_t offset,
 
 	if (sb->s_flags & SB_RDONLY) {
 		SSDFS_WARN("unable to write on RO file system\n");
+		/*
+		 * The caller's reference is consumed in any case
+		 * (as on success or I/O error path).
+		 */
+		if (folio)
+			ssdfs_folio_put(folio);
 		return -EROFS;
 	}
 

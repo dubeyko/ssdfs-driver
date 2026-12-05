@@ -3340,16 +3340,16 @@ ssdfs_maptbl_frag_leb_table_show(struct ssdfs_maptbl_frag_attr *attr,
 		/* Show header info for first folio */
 		if (i == 0) {
 			/* Verify header magic */
-			if (le32_to_cpu(hdr->magic) != SSDFS_LEB_TABLE_MAGIC) {
+			if (le16_to_cpu(hdr->magic) != SSDFS_LEB_TABLE_MAGIC) {
 				count += snprintf(buf + count, PAGE_SIZE - count,
 						  "  Header: INVALID MAGIC (0x%x != 0x%x)\n",
-						  le32_to_cpu(hdr->magic),
+						  le16_to_cpu(hdr->magic),
 						  SSDFS_LEB_TABLE_MAGIC);
 				goto finish_folio_processing;
 			}
 			count += snprintf(buf + count, PAGE_SIZE - count,
 					  "  Header: magic=0x%x, start_leb=%llu, lebs_count=%u\n",
-					  le32_to_cpu(hdr->magic),
+					  le16_to_cpu(hdr->magic),
 					  le64_to_cpu(hdr->start_leb),
 					  le16_to_cpu(hdr->lebs_count));
 		}
@@ -3457,16 +3457,16 @@ ssdfs_maptbl_frag_peb_table_show(struct ssdfs_maptbl_frag_attr *attr,
 		/* Show header info */
 		if (i == fdesc->lebtbl_pages) {
 			/* Verify header magic */
-			if (le32_to_cpu(hdr->magic) != SSDFS_PEB_TABLE_MAGIC) {
+			if (le16_to_cpu(hdr->magic) != SSDFS_PEB_TABLE_MAGIC) {
 				count += snprintf(buf + count, PAGE_SIZE - count,
 						  "  Header: INVALID MAGIC (0x%x != 0x%x)\n",
-						  le32_to_cpu(hdr->magic),
+						  le16_to_cpu(hdr->magic),
 						  SSDFS_PEB_TABLE_MAGIC);
 				goto finish_peb_folio_processing;
 			}
 			count += snprintf(buf + count, PAGE_SIZE - count,
 					  "  Header: magic=0x%x, start_peb=%llu, pebs_count=%u\n",
-					  le32_to_cpu(hdr->magic),
+					  le16_to_cpu(hdr->magic),
 					  le64_to_cpu(hdr->start_peb),
 					  le16_to_cpu(hdr->pebs_count));
 		}
@@ -3696,10 +3696,10 @@ ssdfs_maptbl_frag_leb_table_section_show(struct ssdfs_maptbl_fragment_desc *fdes
 		kaddr = kmap_local_folio(folio, 0);
 		hdr = (struct ssdfs_leb_table_fragment_header *)kaddr;
 
-		if (le32_to_cpu(hdr->magic) != SSDFS_LEB_TABLE_MAGIC) {
+		if (le16_to_cpu(hdr->magic) != SSDFS_LEB_TABLE_MAGIC) {
 			count += snprintf(buf + count, PAGE_SIZE - count,
 					  "  Header: INVALID MAGIC (0x%x != 0x%x)\n",
-					  le32_to_cpu(hdr->magic),
+					  le16_to_cpu(hdr->magic),
 					  SSDFS_LEB_TABLE_MAGIC);
 			goto finish_folio;
 		}
@@ -3816,10 +3816,10 @@ ssdfs_maptbl_frag_peb_table_section_show(struct ssdfs_maptbl_fragment_desc *fdes
 		kaddr = kmap_local_folio(folio, 0);
 		hdr = (struct ssdfs_peb_table_fragment_header *)kaddr;
 
-		if (le32_to_cpu(hdr->magic) != SSDFS_PEB_TABLE_MAGIC) {
+		if (le16_to_cpu(hdr->magic) != SSDFS_PEB_TABLE_MAGIC) {
 			count += snprintf(buf + count, PAGE_SIZE - count,
 					  "  Header: INVALID MAGIC (0x%x != 0x%x)\n",
-					  le32_to_cpu(hdr->magic),
+					  le16_to_cpu(hdr->magic),
 					  SSDFS_PEB_TABLE_MAGIC);
 			goto finish_peb_folio;
 		}
@@ -3853,7 +3853,7 @@ ssdfs_maptbl_frag_peb_table_section_show(struct ssdfs_maptbl_fragment_desc *fdes
 					  le32_to_cpu(peb_desc[j].erase_cycles),
 					  peb_desc[j].type,
 					  peb_desc[j].state,
-					  le16_to_cpu(peb_desc[j].flags));
+					  peb_desc[j].flags);
 			current_entry++;
 		}
 

@@ -431,8 +431,8 @@ static void test_submit_bio_wait_redirect_propagates_error(struct kunit *test)
 static int fake_sync_folio_request_success(struct super_block *sb,
 					    struct folio *folio,
 					    loff_t offset,
-					    unsigned int op,
-					    int op_flags,
+					    blk_opf_t op,
+					    blk_opf_t op_flags,
 					    u8 write_stream)
 {
 	return 0;
@@ -441,8 +441,8 @@ static int fake_sync_folio_request_success(struct super_block *sb,
 static int fake_sync_folio_request_error(struct super_block *sb,
 					  struct folio *folio,
 					  loff_t offset,
-					  unsigned int op,
-					  int op_flags,
+					  blk_opf_t op,
+					  blk_opf_t op_flags,
 					  u8 write_stream)
 {
 	return -EIO;
@@ -451,8 +451,8 @@ static int fake_sync_folio_request_error(struct super_block *sb,
 static int fake_sync_batch_request_success(struct super_block *sb,
 					    struct folio_batch *batch,
 					    loff_t offset,
-					    unsigned int op,
-					    int op_flags,
+					    blk_opf_t op,
+					    blk_opf_t op_flags,
 					    u8 write_stream)
 {
 	return 0;
@@ -461,8 +461,8 @@ static int fake_sync_batch_request_success(struct super_block *sb,
 static int fake_sync_batch_request_error(struct super_block *sb,
 					  struct folio_batch *batch,
 					  loff_t offset,
-					  unsigned int op,
-					  int op_flags,
+					  blk_opf_t op,
+					  blk_opf_t op_flags,
 					  u8 write_stream)
 {
 	return -EIO;

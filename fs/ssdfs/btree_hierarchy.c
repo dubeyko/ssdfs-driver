@@ -3105,6 +3105,7 @@ int ssdfs_define_hybrid_node_moving_items(struct ssdfs_btree *tree,
 
 	case SSDFS_EXTENTS_BTREE:
 	case SSDFS_SHARED_EXTENTS_BTREE:
+	case SSDFS_SNAPSHOTS_BTREE:
 		/* no additional check is necessary */
 		calculated_items = items_count;
 		break;
@@ -3334,6 +3335,7 @@ int ssdfs_btree_define_hybrid2leaf_moving_items(struct ssdfs_btree *tree,
 
 	case SSDFS_EXTENTS_BTREE:
 	case SSDFS_SHARED_EXTENTS_BTREE:
+	case SSDFS_SNAPSHOTS_BTREE:
 		/* no additional check is necessary */
 		calculated_items = items_count;
 		break;

@@ -418,7 +418,7 @@ int ssdfs_segment_destroy_object(struct ssdfs_segment_info *si)
 }
 
 /*
- * ssdfs_segment_create_object() - create segment object
+ * __ssdfs_segment_create_object() - create segment object
  * @fsi: pointer on shared file system object
  * @seg: segment number
  * @seg_state: segment state
@@ -438,13 +438,14 @@ int ssdfs_segment_destroy_object(struct ssdfs_segment_info *si)
  * %-ENOMEM     - unable to allocate memory.
  * %-ERANGE     - internal error.
  */
-int ssdfs_segment_create_object(struct ssdfs_fs_info *fsi,
-				u64 seg,
-				int seg_state,
-				u16 seg_type,
-				u16 log_pages,
-				u8 create_threads,
-				struct ssdfs_segment_info *si)
+static
+int __ssdfs_segment_create_object(struct ssdfs_fs_info *fsi,
+				  u64 seg,
+				  int seg_state,
+				  u16 seg_type,
+				  u16 log_pages,
+				  u8 create_threads,
+				  struct ssdfs_segment_info *si)
 {
 	struct ssdfs_peb_container *pebc;
 	int state = SSDFS_BLK2OFF_OBJECT_CREATED;
@@ -775,6 +776,51 @@ fail_construct_seg_obj:
 		atomic_set(&si->obj_state, SSDFS_SEG_OBJECT_FAILURE);
 
 	wake_up_all(&si->object_queue);
+
+	return err;
+}
+
+/*
+ * ssdfs_segment_create_object() - create segment object
+ * @fsi: pointer on shared file system object
+ * @seg: segment number
+ * @seg_state: segment state
+ * @seg_type: segment type
+ * @log_pages: count of pages in log
+ * @create_threads: number of flush PEB's threads for new page requests
+ * @si: pointer on segment object [in|out]
+ *
+ * A segment object can be created at runtime (for example, a new
+ * segment is requested by the write path or by GC). The creation
+ * allocates memory by means of the kernel subsystems that use
+ * GFP_KERNEL internally (sysfs/kobject, kthread, crypto, xarray).
+ * The whole creation is executed in NOFS scope, so that the memory
+ * reclaim cannot recurse into the file system while the caller
+ * holds the file system's locks.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-ENOMEM     - unable to allocate memory.
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_segment_create_object(struct ssdfs_fs_info *fsi,
+				u64 seg,
+				int seg_state,
+				u16 seg_type,
+				u16 log_pages,
+				u8 create_threads,
+				struct ssdfs_segment_info *si)
+{
+	unsigned int nofs_flags;
+	int err;
+
+	nofs_flags = memalloc_nofs_save();
+	err = __ssdfs_segment_create_object(fsi, seg, seg_state, seg_type,
+					    log_pages, create_threads, si);
+	memalloc_nofs_restore(nofs_flags);
 
 	return err;
 }

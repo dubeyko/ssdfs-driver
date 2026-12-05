@@ -34,13 +34,27 @@
 
 #include <trace/events/ssdfs.h>
 
+/*
+ * ssdfs_fill_super() sets SSDFS_REGULAR_FS_OPERATIONS at the end
+ * of successful mount. The next states (for example, sync) mean
+ * the finished mount too.
+ */
+static inline
+bool is_ssdfs_mount_finished(struct ssdfs_fs_info *fsi)
+{
+	return atomic_read_acquire(&fsi->global_fs_state) !=
+					SSDFS_UNKNOWN_GLOBAL_FS_STATE;
+}
+
 #define SNAPTREE_THREAD_WAKE_CONDITION(tree) \
 	(kthread_should_stop() || \
 	 !is_ssdfs_snapshot_reqs_queue_empty(&tree->requests.queue))
-#define SNAPTREE_THREAD_RDONLY_WAKE_CONDITION() \
-	(kthread_should_stop())
+#define SNAPTREE_THREAD_RDONLY_WAKE_CONDITION(fsi) \
+	(kthread_should_stop() || !sb_rdonly((fsi)->sb))
 #define SNAPTREE_FAILED_THREAD_WAKE_CONDITION() \
 	(kthread_should_stop())
+#define SNAPTREE_THREAD_MOUNT_WAKE_CONDITION(fsi) \
+	(kthread_should_stop() || is_ssdfs_mount_finished(fsi))
 
 static inline
 bool has_any_snapshot_been_deleted(struct ssdfs_snapshots_btree_info *tree)
@@ -70,6 +84,7 @@ bool is_time_process_requests(struct ssdfs_snapshots_btree_info *tree)
  * [failure] - error code:
  *
  * %-EINVAL     - invalid input.
+ * %-EBUSY      - mapping table is under flush (try later).
  */
 static int
 ssdfs_check_necessity_delete_peb2time(struct ssdfs_fs_info *fsi,
@@ -79,8 +94,10 @@ ssdfs_check_necessity_delete_peb2time(struct ssdfs_fs_info *fsi,
 	struct ssdfs_peb2time_set *peb2time;
 	struct ssdfs_btree_search *search = NULL;
 	struct ssdfs_timestamp_range range;
+	enum ssdfs_snapshots_range_state state;
 	u8 pairs_count;
 	u64 create_time;
+	u64 set_key;
 	int i;
 	int err = 0;
 
@@ -107,6 +124,7 @@ ssdfs_check_necessity_delete_peb2time(struct ssdfs_fs_info *fsi,
 	peb2time = (struct ssdfs_peb2time_set *)item;
 	pairs_count = peb2time->pairs_count;
 	create_time = le64_to_cpu(peb2time->create_time);
+	set_key = ssdfs_get_peb2time_set_key(peb2time);
 
 	if (pairs_count == 0 || pairs_count > SSDFS_PEB2TIME_ARRAY_CAPACITY) {
 		SSDFS_ERR("corrupted PEB2time set: "
@@ -126,6 +144,7 @@ ssdfs_check_necessity_delete_peb2time(struct ssdfs_fs_info *fsi,
 		struct ssdfs_peb_timestamps peb_timestamps;
 		u64 peb_id;
 		u64 last_log_time;
+		int res;
 
 		pair = &peb2time->array[i];
 		peb_id = le64_to_cpu(pair->peb_id);
@@ -134,62 +153,73 @@ ssdfs_check_necessity_delete_peb2time(struct ssdfs_fs_info *fsi,
 		range.start = create_time;
 		range.end = last_log_time;
 
-		ssdfs_btree_search_init(search);
-		err = ssdfs_snapshots_btree_check_range(tree, &range, search);
-		if (err == -ENODATA) {
-			int res;
+		/*
+		 * The pairs are sorted by last log time. The range of
+		 * every next pair includes the range of the previous one.
+		 * So, the PEBs are released from the first pair.
+		 */
+		state = ssdfs_snapshots_btree_has_snapshot(tree, &range);
+		if (state == SSDFS_SNAPSHOTS_RANGE_HAS_SNAPSHOT) {
+			/*
+			 * The PEB keeps the data of snapshot(s).
+			 * The next pairs include this range too.
+			 */
+			break;
+		} else if (state != SSDFS_SNAPSHOTS_RANGE_HAS_NO_SNAPSHOTS) {
+			err = -ERANGE;
+			SSDFS_ERR("fail to check snapshots range: "
+				  "start_timestamp %llu, "
+				  "end_timestamp %llu, state %#x\n",
+				  create_time, last_log_time, state);
+			goto finish_check_peb2time_set;
+		}
+
+		err = ssdfs_maptbl_set_pre_erased_snapshot_peb(fsi, peb_id,
+							       &init_end);
+		if (err == -EAGAIN) {
+			res = wait_for_completion_timeout(init_end,
+						SSDFS_DEFAULT_TIMEOUT);
+			if (res == 0) {
+				err = -ERANGE;
+				SSDFS_ERR("maptbl init failed: "
+					  "err %d\n", err);
+				goto finish_check_peb2time_set;
+			}
 
 			err = ssdfs_maptbl_set_pre_erased_snapshot_peb(fsi,
 								peb_id,
 								&init_end);
-			if (err == -EAGAIN) {
-				res = wait_for_completion_timeout(init_end,
-							SSDFS_DEFAULT_TIMEOUT);
-				if (res == 0) {
-					err = -ERANGE;
-					SSDFS_ERR("maptbl init failed: "
-						  "err %d\n", err);
-					goto finish_check_peb2time_set;
-				}
+		}
 
-				err =
-				   ssdfs_maptbl_set_pre_erased_snapshot_peb(fsi,
-								    peb_id,
-								    &init_end);
-			}
-
-			if (unlikely(err)) {
-				SSDFS_ERR("fail to set pre-erase state: "
-					  "peb_id %llu, err %d\n",
-					  peb_id, err);
-				goto finish_check_peb2time_set;
-			}
-
-			ssdfs_btree_search_init(search);
-
-			peb_timestamps.peb_id = peb_id;
-			peb_timestamps.create_time = create_time;
-			peb_timestamps.last_log_time = last_log_time;
-
-			err = ssdfs_snapshots_btree_delete_peb2time(tree,
-								&peb_timestamps,
-								search);
-			if (unlikely(err)) {
-				SSDFS_ERR("fail to delete PEB2time pair: "
-					  "peb_id %llu, create_time %llu, "
-					  "last_log_time %llu, err %d\n",
-					  peb_id, create_time,
-					  last_log_time, err);
-				goto finish_check_peb2time_set;
-			}
-		} else if (err == -EAGAIN) {
-			err = 0;
-			/* continue logic */
+		if (err == -EBUSY) {
+			/*
+			 * Mapping table is under flush.
+			 * The PEB will be released later.
+			 */
+			goto finish_check_peb2time_set;
 		} else if (unlikely(err)) {
-			SSDFS_ERR("fail to find snapshot: "
-				  "start_timestamp %llu, end_timestamp %llu, "
-				  "err %d\n",
-				  create_time, last_log_time, err);
+			SSDFS_ERR("fail to set pre-erase state: "
+				  "peb_id %llu, err %d\n",
+				  peb_id, err);
+			goto finish_check_peb2time_set;
+		}
+
+		ssdfs_btree_search_init(search);
+
+		peb_timestamps.peb_id = peb_id;
+		peb_timestamps.create_time = create_time;
+		peb_timestamps.last_log_time = last_log_time;
+
+		err = ssdfs_snapshots_btree_delete_peb2time(tree,
+							    &peb_timestamps,
+							    set_key,
+							    search);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to delete PEB2time pair: "
+				  "peb_id %llu, create_time %llu, "
+				  "last_log_time %llu, err %d\n",
+				  peb_id, create_time,
+				  last_log_time, err);
 			goto finish_check_peb2time_set;
 		}
 	}
@@ -201,11 +231,154 @@ finish_check_peb2time_set:
 }
 
 /*
+ * ssdfs_snapshots_btree_execute_request() - execute snapshot request
+ * @tree: snapshots btree
+ * @snr: snapshot request
+ * @search: search object
+ *
+ * This function executes the request of the snapshots btree's queue.
+ * The caller is the owner of @snr and has to free it.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code.
+ */
+static
+int ssdfs_snapshots_btree_execute_request(struct ssdfs_snapshots_btree_info *tree,
+					  struct ssdfs_snapshot_request *snr,
+					  struct ssdfs_btree_search *search)
+{
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree || !snr || !search);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	ssdfs_btree_search_init(search);
+
+	switch (snr->operation) {
+	case SSDFS_CREATE_SNAPSHOT:
+		err = ssdfs_snapshots_btree_add(tree, snr, search);
+		if (err == -EEXIST) {
+			/* snapshot exist -> do nothing */
+			err = 0;
+			SSDFS_ERR("snapshot exists already\n");
+			SHOW_SNAPSHOT_INFO(snr);
+		} else if (unlikely(err)) {
+			SSDFS_ERR("fail to create snapshot: err %d\n", err);
+			SHOW_SNAPSHOT_INFO(snr);
+		}
+		break;
+
+	case SSDFS_MODIFY_SNAPSHOT:
+		err = ssdfs_snapshots_btree_change(tree, snr, search);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to modify snapshot: err %d\n", err);
+			SHOW_SNAPSHOT_INFO(snr);
+		}
+		break;
+
+	case SSDFS_REMOVE_SNAPSHOT:
+	case SSDFS_REMOVE_RANGE:
+		err = ssdfs_snapshots_btree_delete(tree, snr, search);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to delete snapshot: err %d\n", err);
+			SHOW_SNAPSHOT_INFO(snr);
+		}
+		break;
+
+	case SSDFS_ADD_PEB2TIME: {
+		struct ssdfs_peb_timestamps peb2time = {
+			.peb_id = snr->peb2time.peb_id,
+			.create_time = snr->create_time,
+			.last_log_time = snr->peb2time.last_log_time,
+		};
+
+		err = ssdfs_snapshots_btree_add_peb2time(tree, &peb2time,
+							 search);
+		if (err == -EEXIST) {
+			/* PEB2time pair has been added already */
+			err = 0;
+		} else if (unlikely(err)) {
+			SSDFS_ERR("fail to add peb2time: "
+				  "peb_id %llu, create_time %llu, "
+				  "last_log_time %llu, err %d\n",
+				  peb2time.peb_id, peb2time.create_time,
+				  peb2time.last_log_time, err);
+		} else {
+			/*
+			 * The PEB has been moved into the snapshot state
+			 * without the check of the snapshots tree.
+			 * Initiate the check of PEB2time pairs: the PEB
+			 * will be released if it hasn't any snapshot.
+			 */
+			atomic64_inc(&tree->deleted_snapshots);
+		}
+		break;
+	}
+
+	default:
+		SSDFS_ERR("unsupported operation type: "
+			  "operation %#x\n",
+			  snr->operation);
+		break;
+	};
+
+	return err;
+}
+
+/*
+ * ssdfs_snapshots_btree_queue_add_peb2time() - add PEB2time pair later
+ * @tree: snapshots btree
+ * @peb2time: PEB2time pair
+ *
+ * The PEB flush threads cannot add a PEB2time pair into the snapshots
+ * btree directly: the snapshots btree flush holds the tree's lock
+ * while it waits for the PEB flush threads to write the tree's nodes.
+ * This function queues the request for the snapshots btree thread.
+ * The PEB has been moved into the snapshot state without the search
+ * in the snapshots btree. So, the snapshots btree thread checks
+ * the PEB2time pair after adding.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENOMEM     - fail to allocate memory.
+ */
+int ssdfs_snapshots_btree_queue_add_peb2time(struct ssdfs_snapshots_btree_info *tree,
+					     struct ssdfs_peb_timestamps *peb2time)
+{
+	struct ssdfs_snapshot_request *snr;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tree || !peb2time);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	snr = ssdfs_snapshot_request_alloc();
+	if (!snr) {
+		SSDFS_ERR("fail to allocate snapshot request\n");
+		return -ENOMEM;
+	}
+
+	snr->operation = SSDFS_ADD_PEB2TIME;
+	snr->peb2time.peb_id = peb2time->peb_id;
+	snr->create_time = peb2time->create_time;
+	snr->peb2time.last_log_time = peb2time->last_log_time;
+
+	ssdfs_snapshot_reqs_queue_add_tail(&tree->requests.queue, snr);
+	wake_up_all(&tree->wait_queue);
+
+	return 0;
+}
+
+/*
  * ssdfs_snapshots_btree_thread_func() - snapshots btree thread's function
  */
 static
 int ssdfs_snapshots_btree_thread_func(void *data)
 {
+	int operation;
 	struct ssdfs_fs_info *fsi = data;
 	struct ssdfs_snapshots_btree_info *tree;
 	struct ssdfs_snapshot_reqs_queue *rq;
@@ -232,6 +405,21 @@ int ssdfs_snapshots_btree_thread_func(void *data)
 		SSDFS_ERR("fail to allocate btree search object\n");
 		goto sleep_failed_snapshots_btree_thread;
 	}
+
+	/*
+	 * The thread is started during mount operation. The processing
+	 * of the snapshots tree requires the completely initialized
+	 * metadata structures (for example, segment bitmap).
+	 * So, wait the end of mount operation. ssdfs_fill_super()
+	 * wakes up the thread at the end of successful mount.
+	 * The thread is stopped without the processing of requests
+	 * if the mount has failed.
+	 */
+	wait_event_interruptible(*wait_queue,
+				 SNAPTREE_THREAD_MOUNT_WAKE_CONDITION(fsi));
+
+	if (!is_ssdfs_mount_finished(fsi))
+		goto finish_thread;
 
 repeat:
 	if (unlikely(err)) {
@@ -277,6 +465,7 @@ try_process_queue:
 
 		case SSDFS_SNAPSHOTS_BTREE_CREATED:
 		case SSDFS_SNAPSHOTS_BTREE_INITIALIZED:
+		case SSDFS_SNAPSHOTS_BTREE_DIRTY:
 			/* continue to work */
 			break;
 
@@ -302,68 +491,19 @@ try_process_queue:
 			goto repeat;
 		}
 
-		switch (snr->operation) {
-		case SSDFS_CREATE_SNAPSHOT:
-			ssdfs_btree_search_init(search);
-			err = ssdfs_snapshots_btree_add(tree, snr, search);
-			if (err == -EEXIST) {
-				/* snapshot exist -> do nothing */
-				err = 0;
-				SSDFS_ERR("snapshot exists already\n");
-				SHOW_SNAPSHOT_INFO(snr);
-				ssdfs_snapshot_request_free(snr);
-				continue;
-			} else if (unlikely(err)) {
-				ssdfs_fs_error(tree->generic_tree.fsi->sb,
-						__FILE__, __func__, __LINE__,
-						"fail to create snapshot: "
-						"err %d\n", err);
-				SHOW_SNAPSHOT_INFO(snr);
-				ssdfs_snapshot_request_free(snr);
-				goto repeat;
-			} else
-				ssdfs_snapshot_request_free(snr);
-			break;
+		operation = snr->operation;
+		err = ssdfs_snapshots_btree_execute_request(tree, snr, search);
+		ssdfs_snapshot_request_free(snr);
+		snr = NULL;
 
-		case SSDFS_MODIFY_SNAPSHOT:
-			ssdfs_btree_search_init(search);
-			err = ssdfs_snapshots_btree_change(tree, snr, search);
-			if (unlikely(err)) {
-				ssdfs_fs_error(tree->generic_tree.fsi->sb,
-						__FILE__, __func__, __LINE__,
-						"fail to modify snapshot: "
-						"err %d\n", err);
-				SHOW_SNAPSHOT_INFO(snr);
-				ssdfs_snapshot_request_free(snr);
-				goto repeat;
-			} else
-				ssdfs_snapshot_request_free(snr);
-			break;
-
-		case SSDFS_REMOVE_SNAPSHOT:
-		case SSDFS_REMOVE_RANGE:
-			ssdfs_btree_search_init(search);
-			err = ssdfs_snapshots_btree_delete(tree, snr, search);
-			if (unlikely(err)) {
-				ssdfs_fs_error(tree->generic_tree.fsi->sb,
-						__FILE__, __func__, __LINE__,
-						"fail to delete snapshot: "
-						"err %d\n", err);
-				SHOW_SNAPSHOT_INFO(snr);
-				ssdfs_snapshot_request_free(snr);
-				goto repeat;
-			} else
-				ssdfs_snapshot_request_free(snr);
-			break;
-
-		default:
-			SSDFS_ERR("unsupported operation type: "
-				  "operation %#x\n",
-				  snr->operation);
-			ssdfs_snapshot_request_free(snr);
-			snr = NULL;
-			break;
-		};
+		if (unlikely(err)) {
+			ssdfs_fs_error(tree->generic_tree.fsi->sb,
+					__FILE__, __func__, __LINE__,
+					"fail to execute snapshot request: "
+					"operation %#x, err %d\n",
+					operation, err);
+			goto repeat;
+		}
 	};
 
 	if (has_any_snapshot_been_deleted(tree)) {
@@ -430,7 +570,8 @@ try_process_queue:
 			}
 
 			if (items_count == 0) {
-				err = -ENOENT;
+				/* nothing to check in empty node */
+				err = 0;
 				SSDFS_DBG("empty leaf node\n");
 				goto finish_snapshots_tree_processing;
 			}
@@ -474,7 +615,18 @@ try_process_queue:
 				err = ssdfs_check_necessity_delete_peb2time(fsi,
 									  tree,
 									  item);
-				if (unlikely(err)) {
+				if (err == -EBUSY) {
+					/*
+					 * Mapping table is under flush.
+					 * The check of PEB2time sets will be
+					 * repeated after the next wake up
+					 * (deleted_snapshots isn't decreased).
+					 */
+					err = 0;
+					ssdfs_btree_search_forget_parent_node(search);
+					ssdfs_btree_search_forget_child_node(search);
+					goto sleep_snapshots_btree_thread;
+				} else if (unlikely(err)) {
 					SSDFS_ERR("fail to check item: "
 						  "index %llu, err %d\n",
 						  i, err);
@@ -543,7 +695,7 @@ sleep_snapshots_btree_thread:
 
 sleep_read_only_snapshots_btree_thread:
 	wait_event_interruptible_timeout(*wait_queue,
-					SNAPTREE_THREAD_RDONLY_WAKE_CONDITION(),
+					SNAPTREE_THREAD_RDONLY_WAKE_CONDITION(fsi),
 					SSDFS_DEFAULT_TIMEOUT);
 	goto repeat;
 

@@ -125,7 +125,7 @@ void ssdfs_compressors_exit(void);
 /* dev_bdev.c */
 struct bio *ssdfs_bdev_bio_alloc(struct block_device *bdev,
 				 unsigned int nr_iovecs,
-				 unsigned int op,
+				 blk_opf_t op,
 				 gfp_t gfp_mask);
 void ssdfs_bdev_bio_put(struct bio *bio);
 int ssdfs_bdev_bio_add_folio(struct bio *bio, struct folio *folio,
@@ -150,14 +150,14 @@ int ssdfs_bdev_submit_bio_wait(struct bio *bio);
 int ssdfs_bdev_sync_folio_request(struct super_block *sb,
 				  struct folio *folio,
 				  loff_t offset,
-				  unsigned int op,
-				  int op_flags,
+				  blk_opf_t op,
+				  blk_opf_t op_flags,
 				  u8 write_stream);
 int ssdfs_bdev_sync_batch_request(struct super_block *sb,
 				  struct folio_batch *batch,
 				  loff_t offset,
-				  unsigned int op,
-				  int op_flags,
+				  blk_opf_t op,
+				  blk_opf_t op_flags,
 				  u8 write_stream);
 sector_t ssdfs_bdev_calc_sector(loff_t offset, u32 block_size);
 int ssdfs_bdev_calc_read_batch_range(loff_t offset, size_t len,
@@ -188,12 +188,12 @@ int ssdfs_zns_sync_folio_request(struct super_block *sb,
 				 struct folio *folio,
 				 sector_t zone_start,
 				 loff_t offset,
-				 unsigned int op, int op_flags);
+				 blk_opf_t op_flags);
 int ssdfs_zns_sync_batch_request(struct super_block *sb,
 				 struct folio_batch *batch,
 				 sector_t zone_start,
 				 loff_t offset,
-				 unsigned int op, int op_flags);
+				 blk_opf_t op_flags);
 #endif /* IS_ENABLED(CONFIG_KUNIT) */
 
 /* dir.c */
@@ -408,6 +408,7 @@ void ssdfs_tunefs_get_new_config_request(struct ssdfs_fs_info *fsi,
 				struct ssdfs_tunefs_config_request *new_config);
 void ssdfs_tunefs_save_new_config_request(struct ssdfs_fs_info *fsi,
 					struct ssdfs_tunefs_options *options);
+void ssdfs_tunefs_apply_new_config_request(struct ssdfs_fs_info *fsi);
 
 /* volume_header.c */
 bool __is_ssdfs_segment_header_magic_valid(struct ssdfs_signature *magic);

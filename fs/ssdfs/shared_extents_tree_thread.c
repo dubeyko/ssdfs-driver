@@ -240,8 +240,8 @@ int ssdfs_shextree_try_merge_extents(struct ssdfs_extent_info *ei,
 #define SHEXTREE_THREAD_WAKE_CONDITION(tree, index) \
 	(kthread_should_stop() || \
 	 has_shextree_pre_invalid_extents(SHEXTREE_PTR(tree), index))
-#define SHEXTREE_THREAD_RDONLY_WAKE_CONDITION() \
-	(kthread_should_stop())
+#define SHEXTREE_THREAD_RDONLY_WAKE_CONDITION(tree) \
+	(kthread_should_stop() || !sb_rdonly(SHEXTREE_PTR(tree)->fsi->sb))
 #define SHEXTREE_FAILED_THREAD_WAKE_CONDITION() \
 	(kthread_should_stop())
 
@@ -474,7 +474,7 @@ sleep_read_only_shextree_thread:
 	SSDFS_DBG("READ-ONLY state: go to sleep...\n");
 #endif /* CONFIG_SSDFS_DEBUG */
 	wait_event_interruptible_timeout(*wait_queue,
-					SHEXTREE_THREAD_RDONLY_WAKE_CONDITION(),
+					SHEXTREE_THREAD_RDONLY_WAKE_CONDITION(tree),
 					SSDFS_DEFAULT_TIMEOUT);
 	goto repeat;
 

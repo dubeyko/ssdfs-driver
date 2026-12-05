@@ -93,11 +93,6 @@ void ssdfs_block_bmap_check_memory_leaks(void)
 #endif /* CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING */
 }
 
-extern const bool detect_free_blk[U8_MAX + 1];
-extern const bool detect_pre_allocated_blk[U8_MAX + 1];
-extern const bool detect_valid_blk[U8_MAX + 1];
-extern const bool detect_invalid_blk[U8_MAX + 1];
-
 #define ALIGNED_START_BLK(blk) ({ \
 	u32 aligned_blk; \
 	aligned_blk = (blk >> SSDFS_BLK_STATE_BITS) << SSDFS_BLK_STATE_BITS; \

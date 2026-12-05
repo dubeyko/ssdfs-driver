@@ -63,6 +63,7 @@
 #include "xattr.h"
 #include "acl.h"
 #include "snapshots_tree.h"
+#include "snapshot_requests_queue.h"
 #include "invalidated_extents_tree.h"
 #include "fscrypt.h"
 #ifdef CONFIG_SSDFS_QUOTA
@@ -292,6 +293,26 @@ static void ssdfs_init_inode_once(void *obj)
 	inode_init_once(&ii->vfs_inode);
 }
 
+/*
+ * ssdfs_wake_up_metadata_threads() - wake up metadata subsystems' threads
+ * @fsi: pointer on shared file system object
+ *
+ * The threads of metadata subsystems sleep in READ-ONLY state.
+ * This function wakes them up after remount into RW state.
+ */
+static
+void ssdfs_wake_up_metadata_threads(struct ssdfs_fs_info *fsi)
+{
+	if (fsi->shdictree)
+		wake_up_all(&fsi->shdictree->wait_queue);
+	if (fsi->shextree)
+		wake_up_all(&fsi->shextree->wait_queue);
+	if (fsi->snapshots.tree)
+		wake_up_all(&fsi->snapshots.tree->wait_queue);
+	if (fsi->maptbl)
+		wake_up_all(&fsi->maptbl->wait_queue);
+}
+
 static int ssdfs_remount_fs(struct fs_context *fc, struct super_block *sb)
 {
 	struct ssdfs_fs_info *fsi = SSDFS_FS_I(sb);
@@ -354,7 +375,57 @@ static int ssdfs_remount_fs(struct fs_context *fc, struct super_block *sb)
 		sb->s_flags |= SB_RDONLY;
 		SSDFS_DBG("remount in RO mode\n");
 	} else {
+		/*
+		 * Clear SB_RDONLY at the very beginning because
+		 * all next steps require RW state:
+		 * (1) metadata threads wait for !sb_rdonly() and
+		 *     go to sleep again if the flag is still set;
+		 * (2) creation of deferred inodes btree allocates
+		 *     btree nodes (segment bitmap, mapping table,
+		 *     block bitmap, offset translation table) and
+		 *     PEB flush threads refuse any work if SB_RDONLY
+		 *     is set;
+		 * (3) the superblock commit writes on the volume and
+		 *     the device layer refuses any write operation
+		 *     if SB_RDONLY is set.
+		 * File creation can race with the remount after this
+		 * point. The inodes btree refuses inode allocation
+		 * (-EROFS) until the btree has been created.
+		 * The old flags are restored by restore_opts logic
+		 * in the case of failure.
+		 */
+		sb->s_flags &= ~SB_RDONLY;
+
+		/*
+		 * Metadata threads sleep in READ-ONLY state.
+		 * Wake them up to continue the work in RW state.
+		 */
+		ssdfs_wake_up_metadata_threads(fsi);
+
+		/*
+		 * RO mount of fresh volume defers creation of
+		 * inodes btree (it requires write operations).
+		 */
+		err = ssdfs_inodes_btree_finish_deferred_creation(fsi);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to create inodes btree: err %d\n",
+				  err);
+			goto restore_opts;
+		}
+
 		down_write(&fsi->volume_sem);
+
+		/*
+		 * The volume has been in RO state. Metadata has been
+		 * flushed by remount into RO state and nothing has been
+		 * written since that moment. It is safe to apply the tunefs
+		 * request before the superblock commit, so that the new
+		 * configuration is used right after the remount into
+		 * RW state (tune.ssdfs --apply-now).
+		 */
+		mutex_lock(&fsi->tunefs_request.lock);
+		ssdfs_tunefs_apply_new_config_request(fsi);
+		mutex_unlock(&fsi->tunefs_request.lock);
 
 		err = ssdfs_prepare_sb_log(sb, &last_sb_log);
 		if (unlikely(err)) {
@@ -384,7 +455,6 @@ static int ssdfs_remount_fs(struct fs_context *fc, struct super_block *sb)
 			goto restore_opts;
 		}
 
-		sb->s_flags &= ~SB_RDONLY;
 		SSDFS_DBG("remount in RW mode\n");
 	}
 out:
@@ -1096,6 +1166,8 @@ int ssdfs_write_padding_block(struct super_block *sb,
 	}
 
 	ssdfs_folio_lock(folio);
+	if (err)
+		ssdfs_clear_dirty_folio(folio);
 	folio_clear_uptodate(folio);
 unlock_folio:
 	ssdfs_folio_unlock(folio);
@@ -2546,6 +2618,25 @@ finish_copy_items:
 }
 
 /*
+ * ssdfs_sb_log_folio_cancel_write() - restore folio state after failed write
+ * @folio: folio that has been prepared for write
+ *
+ * The folio is marked as uptodate and dirty before ->write_block().
+ * If the write operation fails then the folio has to be clean,
+ * otherwise the folio's release logic complains about the dirty folio.
+ * The reference taken for ->write_block() is not dropped here because
+ * ->write_block() consumes this reference in any case.
+ */
+static inline
+void ssdfs_sb_log_folio_cancel_write(struct folio *folio)
+{
+	ssdfs_folio_lock(folio);
+	ssdfs_clear_dirty_folio(folio);
+	folio_clear_uptodate(folio);
+	ssdfs_folio_unlock(folio);
+}
+
+/*
  * ssdfs_write_payload_folios() - write a payload area's folios into the log
  * @sb: superblock object
  * @vector: payload area's folios (can be empty: nothing to do then)
@@ -2635,6 +2726,8 @@ int ssdfs_write_payload_folios(struct super_block *sb,
 			SSDFS_ERR("fail to write %s page: "
 				  "offset %llu, folio_index %u, size %zu\n",
 				  name, (u64)*sb_offset, i, PAGE_SIZE);
+			/* ->write_block() has consumed the reference */
+			ssdfs_sb_log_folio_cancel_write(payload_folio);
 			return err;
 		}
 
@@ -2836,16 +2929,17 @@ int ssdfs_write_sb_log_block(struct super_block *sb, struct folio *folio,
 
 	err = fsi->devops->write_block(sb, offset, folio,
 					ssdfs_seg2fdp_stream(fsi, seg_type));
+	if (err) {
+		SSDFS_ERR("fail to write %s: offset %llu, err %d\n",
+			  name, (u64)offset, err);
+		/* ->write_block() has consumed the reference */
+		ssdfs_sb_log_folio_cancel_write(folio);
+		return err;
+	}
 
 	ssdfs_folio_lock(folio);
 	folio_clear_uptodate(folio);
 	ssdfs_folio_unlock(folio);
-
-	if (err) {
-		SSDFS_ERR("fail to write %s: offset %llu, err %d\n",
-			  name, (u64)offset, err);
-		return err;
-	}
 
 	return 0;
 }
@@ -3353,6 +3447,18 @@ int ssdfs_commit_super(struct super_block *sb, u16 fs_state,
 
 	mutex_lock(&fsi->tunefs_request.lock);
 
+	if (fs_state == SSDFS_VALID_FS &&
+	    atomic_read(&fsi->global_fs_state) ==
+				SSDFS_UNMOUNT_COMMIT_SUPERBLOCK) {
+		/*
+		 * The last superblock commit of unmount operation.
+		 * Segment bitmap and mapping table have been flushed
+		 * already. It is safe to apply the tunefs request.
+		 * New configuration will be used after next mount.
+		 */
+		ssdfs_tunefs_apply_new_config_request(fsi);
+	}
+
 	err = ssdfs_prepare_volume_header_for_commit(fsi, fsi->vh);
 	if (unlikely(err)) {
 		SSDFS_CRIT("volume header is inconsistent: err %d\n", err);
@@ -3742,6 +3848,9 @@ static int ssdfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	spin_lock_init(&fs_info->requests_lock);
 	INIT_LIST_HEAD(&fs_info->user_data_requests_list);
 #endif /* CONFIG_SSDFS_DEBUG */
+
+	ssdfs_snapshot_reqs_queue_init(&fs_info->snapshots.reqs_queue);
+	ssdfs_snapshot_rules_list_init(&fs_info->snapshots.rules_list);
 
 	/* set initial block size value for valid log search */
 	fs_info->log_pagesize = ilog2(SSDFS_4KB);
@@ -4211,8 +4320,13 @@ finish_initial_sb_commit:
 		}
 	}
 
-	atomic_set(&fs_info->global_fs_state, SSDFS_REGULAR_FS_OPERATIONS);
+	atomic_set_release(&fs_info->global_fs_state,
+			   SSDFS_REGULAR_FS_OPERATIONS);
 	complete_all(&fs_info->mount_end);
+
+	/* the snapshots tree thread waits the end of mount */
+	if (fs_info->snapshots.tree)
+		wake_up_all(&fs_info->snapshots.tree->wait_queue);
 
 	if (sb->s_flags & SB_RDONLY) {
 		SSDFS_INFO("%s (page %s, erase block %s, segment %s) has been mounted READ-ONLY on device %s\n",
@@ -4278,6 +4392,7 @@ release_maptbl_cache:
 	ssdfs_maptbl_cache_destroy(&fs_info->maptbl_cache);
 
 out_free:
+	ssdfs_snapshot_rules_list_remove_all(&fs_info->snapshots.rules_list);
 	ssdfs_destruct_sb_info(&fs_info->sbi);
 	ssdfs_destruct_sb_info(&fs_info->sbi_backup);
 	ssdfs_destruct_sb_snap_info(&fs_info->sb_snapi);
@@ -4439,6 +4554,27 @@ static void ssdfs_quiesce(struct super_block *sb)
 	SSDFS_DBG("shared extents threads have been stoped\n");
 #endif /* CONFIG_SSDFS_DEBUG */
 
+	if (!(sb->s_flags & SB_RDONLY)) {
+#ifdef CONFIG_SSDFS_TRACK_API_CALL
+		SSDFS_ERR("Execute create snapshots...\n");
+#else
+		SSDFS_DBG("Execute create snapshots...\n");
+#endif /* CONFIG_SSDFS_TRACK_API_CALL */
+
+		/*
+		 * Process the snapshot requests and rules (for example,
+		 * a periodic snapshot rule triggered by the final syncfs)
+		 * before stopping the snapshots btree thread. The created
+		 * snapshot requests are queued to the snapshots btree
+		 * thread. The thread processes all queued requests
+		 * before finishing its work.
+		 */
+		err = ssdfs_execute_create_snapshots(fsi);
+		if (err) {
+			SSDFS_ERR("fail to process the snapshots creation\n");
+		}
+	}
+
 	err = ssdfs_stop_snapshots_btree_thread(fsi);
 	if (err == -EIO) {
 		ssdfs_fs_error(fsi->sb,
@@ -4568,17 +4704,6 @@ static void ssdfs_quiesce(struct super_block *sb)
 				SSDFS_ERR("fail to flush shared dictionary: "
 					  "err %d\n", err);
 			}
-		}
-
-#ifdef CONFIG_SSDFS_TRACK_API_CALL
-		SSDFS_ERR("Execute create snapshots...\n");
-#else
-		SSDFS_DBG("Execute create snapshots...\n");
-#endif /* CONFIG_SSDFS_TRACK_API_CALL */
-
-		err = ssdfs_execute_create_snapshots(fsi);
-		if (err) {
-			SSDFS_ERR("fail to process the snapshots creation\n");
 		}
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
@@ -4887,7 +5012,7 @@ static void ssdfs_shutdown(struct super_block *sb)
 	 * Always quiesce the filesystem to flush outstanding metadata,
 	 * regardless of whether a forced shutdown was requested via ioctl.
 	 *
-	 * The SSDFS_FLAGS_SHUTDOWN flag (set by SSDFS_IOC_SHUTDOWN) only
+	 * The SSDFS_FLAGS_SHUTDOWN_BIT flag (set by SSDFS_IOC_SHUTDOWN) only
 	 * gates new write operations (write_inode, sync_fs) so nothing
 	 * new enters the filesystem after the ioctl.  It does not mean
 	 * the quiesce can be skipped here:
@@ -5032,6 +5157,16 @@ static int ssdfs_init_fs_context(struct fs_context *fc)
 	if (!ctx)
 		return -ENOMEM;
 
+	/*
+	 * Remount keeps the current mount options. The options
+	 * that are given to remount override the current ones.
+	 * Otherwise, remount without options (for example,
+	 * mount(2) with MS_REMOUNT and empty data) silently
+	 * resets the mount options into default state.
+	 */
+	if (fc->purpose == FS_CONTEXT_FOR_RECONFIGURE && fc->root)
+		ctx->s_mount_opts = SSDFS_FS_I(fc->root->d_sb)->mount_opts;
+
 	fc->fs_private = ctx;
 	fc->ops = &ssdfs_context_ops;
 
@@ -5090,6 +5225,7 @@ static void ssdfs_destroy_caches(void)
 	ssdfs_destroy_blk2off_frag_obj_cache();
 	ssdfs_destroy_name_info_cache();
 	ssdfs_destroy_seg_object_info_cache();
+	ssdfs_destroy_snap_rule_window_ctx_cache();
 }
 
 static int ssdfs_init_caches(void)
@@ -5108,6 +5244,7 @@ static int ssdfs_init_caches(void)
 	ssdfs_zero_blk2off_frag_obj_cache_ptr();
 	ssdfs_zero_name_info_cache_ptr();
 	ssdfs_zero_seg_object_info_cache_ptr();
+	ssdfs_zero_snap_rule_window_ctx_cache_ptr();
 
 	ssdfs_inode_cachep = kmem_cache_create_usercopy("ssdfs_inode_cache",
 					sizeof(struct ssdfs_inode_info), 0,
@@ -5212,6 +5349,14 @@ static int ssdfs_init_caches(void)
 	if (unlikely(err)) {
 		SSDFS_ERR("unable to create segment object info cache: "
 			  "err %d\n",
+			  err);
+		goto destroy_caches;
+	}
+
+	err = ssdfs_init_snap_rule_window_ctx_cache();
+	if (unlikely(err)) {
+		SSDFS_ERR("unable to create snapshot rule's window "
+			  "context cache: err %d\n",
 			  err);
 		goto destroy_caches;
 	}

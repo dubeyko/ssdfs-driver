@@ -208,6 +208,28 @@ void ssdfs_blk2off_frag_free(void *ptr)
 	kmem_cache_free(ssdfs_blk2off_frag_obj_cachep, frag);
 }
 
+/*
+ * ssdfs_blk2off_frag_discard() - discard blk2off fragment
+ *
+ * The dirty state of fragment is discarded because
+ * the fragment will be never flushed (RO volume).
+ */
+static
+void ssdfs_blk2off_frag_discard(void *ptr)
+{
+	struct ssdfs_phys_offset_table_fragment *frag;
+
+	if (!ptr)
+		return;
+
+	frag = (struct ssdfs_phys_offset_table_fragment *)ptr;
+
+	if (atomic_read(&frag->state) == SSDFS_BLK2OFF_FRAG_DIRTY)
+		atomic_set(&frag->state, SSDFS_BLK2OFF_FRAG_INITIALIZED);
+
+	ssdfs_blk2off_frag_free(ptr);
+}
+
 /******************************************************************************
  *                      BLK2OFF TABLE OBJECT FUNCTIONALITY                    *
  ******************************************************************************/
@@ -764,12 +786,16 @@ void ssdfs_blk2off_table_destroy(struct ssdfs_blk2off_table *table)
 	}
 
 	if (table->peb) {
+		bool discard = table->fsi &&
+				ssdfs_can_discard_dirty_metadata(table->fsi);
+
 		for (i = 0; i < table->pebs_count; i++) {
 			struct ssdfs_sequence_array *sequence;
 
 			sequence = table->peb[i].sequence;
 			ssdfs_destroy_sequence_array(sequence,
-						ssdfs_blk2off_frag_free);
+					discard ? ssdfs_blk2off_frag_discard :
+						  ssdfs_blk2off_frag_free);
 			table->peb[i].sequence = NULL;
 
 			state = atomic_read(&table->peb[i].state);
@@ -777,8 +803,10 @@ void ssdfs_blk2off_table_destroy(struct ssdfs_blk2off_table *table)
 			switch (state) {
 			case SSDFS_BLK2OFF_TABLE_DIRTY:
 			case SSDFS_BLK2OFF_TABLE_DIRTY_PARTIAL_INIT:
-				SSDFS_WARN("unexpected table state %#x\n",
-					   state);
+				if (!discard) {
+					SSDFS_WARN("unexpected table state %#x\n",
+						   state);
+				}
 				break;
 
 			default:
@@ -4098,7 +4126,7 @@ unlock_translation_table:
 	return err;
 }
 
-const u16 last_used_blk[U8_MAX + 1] = {
+static const u16 last_used_blk[U8_MAX + 1] = {
 /* 00 - 0x00 */	U16_MAX, 0, 1, 1,
 /* 01 - 0x04 */	2, 2, 2, 2,
 /* 02 - 0x08 */	3, 3, 3, 3,
@@ -6274,6 +6302,7 @@ finish_extract_extents:
 int
 ssdfs_blk2off_table_prepare_for_commit(struct ssdfs_blk2off_table *table,
 				       u16 peb_index, u16 sequence_id,
+				       u8 compression,
 				       struct ssdfs_blk2off_table_snapshot *sp)
 {
 	struct ssdfs_fs_info *fsi;
@@ -6376,7 +6405,7 @@ ssdfs_blk2off_table_prepare_for_commit(struct ssdfs_blk2off_table *table,
 	if (has_next_fragment)
 		flags |= SSDFS_OFF_TABLE_HAS_NEXT_FRAGMENT;
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (compression) {
 	case SSDFS_BLK2OFF_TBL_ZLIB_COMPR_TYPE:
 	case SSDFS_BLK2OFF_TBL_LZO_COMPR_TYPE:
 	case SSDFS_BLK2OFF_TBL_LZ4_COMPR_TYPE:
@@ -6623,10 +6652,9 @@ static inline
 u8 ssdfs_blk2off_table_compression_type(struct ssdfs_peb_info *pebi,
 					size_t uncompr_size)
 {
-	struct ssdfs_fs_info *fsi = pebi->pebc->parent_si->fsi;
 	u8 compr_type = SSDFS_COMPR_NONE;
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (pebi->current_log.blk2off_compression) {
 	case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
 		compr_type = SSDFS_COMPR_NONE;
 		break;
@@ -6677,10 +6705,9 @@ u8 ssdfs_blk2off_table_fragment_type(struct ssdfs_peb_info *pebi,
 				     int object_type,
 				     size_t uncompr_size)
 {
-	struct ssdfs_fs_info *fsi = pebi->pebc->parent_si->fsi;
 	u8 fragment_type = SSDFS_BLK2OFF_EXTENT_DESC;
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (pebi->current_log.blk2off_compression) {
 	case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
 		switch (object_type) {
 		case SSDFS_BLK2OFF_EXTENT:
@@ -6721,7 +6748,7 @@ u8 ssdfs_blk2off_table_fragment_type(struct ssdfs_peb_info *pebi,
 			break;
 		case SSDFS_BLK2OFF_PHYS_OFFSET:
 			if (uncompr_size <= SSDFS_UNCOMPRESSED_BLOB_SIZE)
-				fragment_type = SSDFS_BLK2OFF_EXTENT_DESC;
+				fragment_type = SSDFS_BLK2OFF_DESC;
 			else
 				fragment_type = SSDFS_BLK2OFF_DESC_LZO;
 			break;
@@ -6739,7 +6766,7 @@ u8 ssdfs_blk2off_table_fragment_type(struct ssdfs_peb_info *pebi,
 			break;
 		case SSDFS_BLK2OFF_PHYS_OFFSET:
 			if (uncompr_size <= SSDFS_UNCOMPRESSED_BLOB_SIZE)
-				fragment_type = SSDFS_BLK2OFF_EXTENT_DESC;
+				fragment_type = SSDFS_BLK2OFF_DESC;
 			else
 				fragment_type = SSDFS_BLK2OFF_DESC_LZ4;
 			break;
@@ -6757,7 +6784,7 @@ u8 ssdfs_blk2off_table_fragment_type(struct ssdfs_peb_info *pebi,
 			break;
 		case SSDFS_BLK2OFF_PHYS_OFFSET:
 			if (uncompr_size <= SSDFS_UNCOMPRESSED_BLOB_SIZE)
-				fragment_type = SSDFS_BLK2OFF_EXTENT_DESC;
+				fragment_type = SSDFS_BLK2OFF_DESC;
 			else
 				fragment_type = SSDFS_BLK2OFF_DESC_ZSTD;
 			break;
@@ -7366,7 +7393,7 @@ int ssdfs_peb_store_blk2off_table_header(struct ssdfs_peb_info *pebi, u16 flags)
 	hdr_flags |= flags;
 	blk2off_tbl->hdr.chain_hdr.flags = cpu_to_le16(hdr_flags);
 
-	switch (fsi->metadata_options.blk2off_tbl.compression) {
+	switch (pebi->current_log.blk2off_compression) {
 	case SSDFS_BLK2OFF_TBL_NOCOMPR_TYPE:
 		blk2off_tbl->hdr.check.flags = cpu_to_le16(SSDFS_CRC32);
 		blk2off_tbl->hdr.chain_hdr.type = SSDFS_BLK2OFF_CHAIN_HDR;
@@ -8675,8 +8702,9 @@ int ssdfs_peb_store_offsets_table(struct ssdfs_peb_info *pebi,
 		}
 
 		err = ssdfs_blk2off_table_prepare_for_commit(table, peb_index,
-							     sequence_id,
-							     &snapshot);
+					sequence_id,
+					pebi->current_log.blk2off_compression,
+					&snapshot);
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to prepare fragment for commit: "
 				  "peb_index %u, sequence_id %u, err %d\n",
@@ -8735,9 +8763,9 @@ get_next_sequence_id:
 							table_start_offset);
 	pebi->current_log.prev_log.blk2off_bytes = le32_to_cpu(desc->size);
 
-	compression = fsi->metadata_options.blk2off_tbl.compression;
+	compression = pebi->current_log.blk2off_compression;
 
-	flags = fsi->metadata_options.blk2off_tbl.flags;
+	flags = pebi->current_log.blk2off_flags;
 	if (flags & SSDFS_BLK2OFF_TBL_MAKE_COMPRESSION) {
 		switch (compression) {
 		case SSDFS_BLK2OFF_TBL_ZLIB_COMPR_TYPE:
