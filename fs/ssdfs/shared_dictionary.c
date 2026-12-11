@@ -612,7 +612,7 @@ int ssdfs_shared_dict_btree_init(struct ssdfs_fs_info *fsi)
 
 	switch (atomic_read(&tree->state)) {
 	case SSDFS_SHDICT_BTREE_CREATED:
-		atomic_set(&tree->state, SSDFS_SHDICT_BTREE_UNDER_INIT);
+		/* continue logic */
 		break;
 
 	default:
@@ -631,6 +631,14 @@ int ssdfs_shared_dict_btree_init(struct ssdfs_fs_info *fsi)
 	tree->generic_tree.create_cno = 0;
 	items_count = root_node.header.items_count;
 
+	/*
+	 * The thread checks the tree's state without the lock.
+	 * So, the tree has to be moved into the final state at once
+	 * if no pre-fetch is needed. Otherwise, the thread can see
+	 * the transient SSDFS_SHDICT_BTREE_UNDER_INIT state, find
+	 * the empty queue, and overwrite the final state by
+	 * SSDFS_SHDICT_BTREE_INITIALIZED.
+	 */
 	if (items_count == 0) {
 		err = 0;
 		atomic_set(&tree->state, SSDFS_SHDICT_BTREE_INITIALIZED);
@@ -641,6 +649,8 @@ int ssdfs_shared_dict_btree_init(struct ssdfs_fs_info *fsi)
 		atomic_set(&tree->state, SSDFS_SHDICT_BTREE_CORRUPTED);
 		goto finish_init;
 	}
+
+	atomic_set(&tree->state, SSDFS_SHDICT_BTREE_UNDER_INIT);
 
 	for (i = 0; i < items_count; i++) {
 		ni = ssdfs_name_info_alloc();

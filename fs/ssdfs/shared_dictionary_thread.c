@@ -82,6 +82,14 @@ int ssdfs_shared_dict_pre_fetch_nodes(struct ssdfs_shared_dict_btree_info *tree,
 	 */
 	down_write(&tree->lock);
 
+	if (atomic_read(&tree->state) != SSDFS_SHDICT_BTREE_UNDER_INIT) {
+		/*
+		 * The state has been checked without the lock.
+		 * The initialization has finished already.
+		 */
+		goto finish_init;
+	}
+
 	do {
 		err = ssdfs_names_queue_remove_first(&ptr->queue, &ni);
 		if (err == -ENODATA) {
@@ -282,8 +290,13 @@ try_process_queue:
 				wake_up_all(&tree->wait_queue);
 				goto repeat;
 			} else {
-				atomic_set(&tree->state,
-					   SSDFS_SHDICT_BTREE_INITIALIZED);
+				/*
+				 * Don't overwrite the state that
+				 * has been changed by somebody else.
+				 */
+				atomic_cmpxchg(&tree->state,
+					       SSDFS_SHDICT_BTREE_UNDER_INIT,
+					       SSDFS_SHDICT_BTREE_INITIALIZED);
 				wake_up_all(&tree->wait_queue);
 			}
 			break;
