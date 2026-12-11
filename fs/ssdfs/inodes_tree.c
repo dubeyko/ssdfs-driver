@@ -294,6 +294,7 @@ int ssdfs_free_inodes_queue_get_first(struct ssdfs_free_inode_range_queue *q,
 {
 	struct ssdfs_inodes_btree_range *first = NULL, *tmp = NULL;
 	bool is_empty = true;
+	bool need_free = false;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -338,6 +339,7 @@ int ssdfs_free_inodes_queue_get_first(struct ssdfs_free_inode_range_queue *q,
 				err = -ERANGE;
 				SSDFS_ERR("empty range\n");
 				list_del(&first->list);
+				need_free = true;
 				goto finish_get_first;
 			}
 
@@ -359,15 +361,23 @@ int ssdfs_free_inodes_queue_get_first(struct ssdfs_free_inode_range_queue *q,
 			first->area.start_index += 1;
 			first->area.count -= 1;
 
-			if (first->area.count == 0)
+			if (first->area.count == 0) {
 				list_del(&first->list);
+				need_free = true;
+			}
 		}
 	}
 
 finish_get_first:
 	spin_unlock(&q->lock);
 
-	if (first && first->area.count == 0) {
+	/*
+	 * Only the thread that removed the exhausted range from
+	 * the queue may free it. Once the lock is released, another
+	 * thread can take the last inode of the range and free it,
+	 * so the range must not be dereferenced here.
+	 */
+	if (need_free) {
 		ssdfs_free_inodes_range_free(first);
 		first = NULL;
 	}
@@ -1526,10 +1536,8 @@ get_free_range:
 
 			err = ssdfs_check_btree_node_availability(tree, range);
 			if (err == -ENOENT) {
-				ssdfs_free_inodes_range_free(range);
-
 				spin_lock(&tree->lock);
-				if (tree->free_inodes <= range->area.count) {
+				if (tree->free_inodes >= range->area.count) {
 					tree->free_inodes -= range->area.count;
 				} else {
 					SSDFS_WARN("corrupted range: "
@@ -1540,6 +1548,9 @@ get_free_range:
 					tree->free_inodes = 0;
 				}
 				spin_unlock(&tree->lock);
+
+				ssdfs_free_inodes_range_free(range);
+				range = NULL;
 
 				number_of_tries = 0;
 			} else if (unlikely(err)) {
