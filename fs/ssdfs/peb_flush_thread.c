@@ -1175,7 +1175,13 @@ u32 ssdfs_peb_log_rest_blocks(struct ssdfs_peb_info *pebi)
  * @pebi: pointer on PEB object
  *
  * free_data_blocks + reserved_blocks cannot exceed the number of
- * blocks available for the current log.
+ * blocks available for the current log. The last log of the log_blocks
+ * window (SSDFS_FINISH_PARTIAL_LOG, SSDFS_FINISH_FULL_LOG) is an
+ * exception. ssdfs_peb_create_log() adds the log footer's blocks to
+ * free_data_blocks, but reserved_blocks keeps them too, because the footer
+ * is stored only if the data and metadata leave space for it
+ * (see ssdfs_peb_commit_last_partial_log()). So, the footer's blocks are
+ * counted twice for such log.
  */
 static inline
 void ssdfs_peb_check_log_space(struct ssdfs_peb_info *pebi)
@@ -1183,18 +1189,39 @@ void ssdfs_peb_check_log_space(struct ssdfs_peb_info *pebi)
 	u32 rest_blocks = ssdfs_peb_log_rest_blocks(pebi);
 	u32 free_blocks = pebi->current_log.free_data_blocks;
 	u32 reserved_blocks = pebi->current_log.reserved_blocks;
+	u32 footer_blocks = 0;
+	int log_strategy;
 
 	if ((free_blocks + reserved_blocks) <= rest_blocks)
 		return;
 
+	log_strategy = is_log_partial(pebi);
+
+	switch (log_strategy) {
+	case SSDFS_FINISH_PARTIAL_LOG:
+	case SSDFS_FINISH_FULL_LOG:
+		footer_blocks = ssdfs_peb_log_footer_metapages(pebi);
+		footer_blocks = min_t(u32, footer_blocks, reserved_blocks);
+		break;
+
+	default:
+		/* footer's blocks are not counted twice */
+		break;
+	}
+
+	if ((free_blocks + reserved_blocks - footer_blocks) <= rest_blocks)
+		return;
+
 	SSDFS_ERR("inconsistent log space: "
 		  "seg %llu, peb %llu, log_blocks %u, start_block %u, "
-		  "sequence_id %d, rest_blocks %u, "
-		  "free_data_blocks %u, reserved_blocks %u\n",
+		  "sequence_id %d, log_strategy %#x, rest_blocks %u, "
+		  "free_data_blocks %u, reserved_blocks %u, "
+		  "footer_blocks %u\n",
 		  pebi->pebc->parent_si->seg_id, pebi->peb_id,
 		  pebi->log_blocks, pebi->current_log.start_block,
 		  atomic_read(&pebi->current_log.sequence_id),
-		  rest_blocks, free_blocks, reserved_blocks);
+		  log_strategy, rest_blocks, free_blocks,
+		  reserved_blocks, footer_blocks);
 }
 
 /*
@@ -15725,6 +15752,49 @@ finish_commit_payload:
 }
 
 /*
+ * ssdfs_peb_check_log_end() - check that committed log is inside of its space
+ * @pebi: pointer on PEB object
+ * @log_strategy: strategy of committed log
+ * @log_offset: offset after the last stored block of the log
+ * @start_block: first block of the committed log
+ * @blocks_per_peb: number of blocks in PEB
+ *
+ * The log cannot cross the boundary of the log_blocks window and
+ * the end of the PEB. Otherwise, the log overwrites the space of
+ * the next log or the next PEB.
+ */
+static inline
+void ssdfs_peb_check_log_end(struct ssdfs_peb_info *pebi,
+			     int log_strategy,
+			     struct ssdfs_peb_log_offset *log_offset,
+			     u32 start_block, u32 blocks_per_peb)
+{
+	u32 end_block;
+	u32 window_end;
+
+	if (pebi->log_blocks == 0)
+		return;
+
+	end_block = log_offset->cur_block;
+	if (log_offset->offset_into_block)
+		end_block++;
+
+	window_end = (start_block / pebi->log_blocks + 1) * pebi->log_blocks;
+
+	if (end_block <= window_end && end_block <= blocks_per_peb)
+		return;
+
+	SSDFS_ERR("log crosses the boundary: "
+		  "seg %llu, peb %llu, log_strategy %#x, log_blocks %u, "
+		  "start_block %u, end_block %u, window_end %u, "
+		  "blocks_per_peb %u, sequence_id %d\n",
+		  pebi->pebc->parent_si->seg_id, pebi->peb_id,
+		  log_strategy, pebi->log_blocks, start_block,
+		  end_block, window_end, blocks_per_peb,
+		  atomic_read(&pebi->current_log.sequence_id));
+}
+
+/*
  * ssdfs_peb_define_next_log_start() - define start of the next log
  * @pebi: pointer on PEB object
  * @log_strategy: strategy in log creation
@@ -15765,6 +15835,9 @@ void ssdfs_peb_define_next_log_start(struct ssdfs_peb_info *pebi,
 
 	blocks_per_peb = min_t(u32, fsi->leb_pages_capacity,
 				   fsi->peb_pages_capacity);
+
+	ssdfs_peb_check_log_end(pebi, log_strategy, log_offset,
+				old_start_block, blocks_per_peb);
 
 	switch (log_strategy) {
 	case SSDFS_START_PARTIAL_LOG:
