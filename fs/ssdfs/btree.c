@@ -423,6 +423,7 @@ void ssdfs_btree_destroy(struct ssdfs_btree *tree)
 {
 	int tree_state;
 	struct radix_tree_iter iter;
+	unsigned long node_index;
 	void __rcu **slot;
 	struct ssdfs_btree_node *node;
 
@@ -484,11 +485,18 @@ void ssdfs_btree_destroy(struct ssdfs_btree *tree)
 		    (struct ssdfs_btree_node *)radix_tree_delete(&tree->nodes,
 								 iter.index);
 
+		/*
+		 * The deletion can free the radix tree's node
+		 * that iterator points on. Resume the iteration
+		 * from the next index before releasing the lock.
+		 */
+		node_index = iter.index;
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&tree->nodes_lock);
 		if (!node) {
 			SSDFS_WARN("empty node pointer: "
 				   "index %llu\n",
-				   (u64)iter.index);
+				   (u64)node_index);
 		} else {
 			switch (atomic_read(&node->type)) {
 			case SSDFS_BTREE_ROOT_NODE:
@@ -589,6 +597,7 @@ static
 int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 {
 	struct radix_tree_iter iter;
+	unsigned long node_index;
 	void __rcu **slot;
 	struct ssdfs_btree_node *node;
 	int tree_height, cur_height;
@@ -626,6 +635,14 @@ int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 						SSDFS_BTREE_NODE_DIRTY_TAG);
 				continue;
 			}
+
+			/*
+			 * The radix tree can be changed while the locks
+			 * are released. Resume the iteration from
+			 * the next index before releasing the locks.
+			 */
+			node_index = iter.index;
+			slot = radix_tree_iter_resume(slot, &iter);
 			spin_unlock(&tree->nodes_lock);
 
 			ssdfs_btree_node_get(node);
@@ -653,7 +670,7 @@ int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 				 */
 				rcu_read_lock();
 				spin_lock(&tree->nodes_lock);
-				radix_tree_tag_set(&tree->nodes, iter.index,
+				radix_tree_tag_set(&tree->nodes, node_index,
 						   SSDFS_BTREE_NODE_TOWRITE_TAG);
 				spin_unlock(&tree->nodes_lock);
 				rcu_read_unlock();
@@ -663,7 +680,7 @@ int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 					ssdfs_btree_node_put(node);
 					SSDFS_ERR("fail to pre-flush node: "
 						  "node_id %llu, err %d\n",
-						  (u64)iter.index, err);
+						  (u64)node_index, err);
 					goto finish_flush_tree_nodes;
 				}
 
@@ -672,7 +689,7 @@ int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 					ssdfs_btree_node_put(node);
 					SSDFS_ERR("fail to flush node: "
 						  "node_id %llu, err %d\n",
-						  (u64)iter.index, err);
+						  (u64)node_index, err);
 					goto finish_flush_tree_nodes;
 				}
 			}
@@ -680,9 +697,9 @@ int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 			rcu_read_lock();
 
 			spin_lock(&tree->nodes_lock);
-			radix_tree_tag_clear(&tree->nodes, iter.index,
+			radix_tree_tag_clear(&tree->nodes, node_index,
 					     SSDFS_BTREE_NODE_DIRTY_TAG);
-			radix_tree_tag_set(&tree->nodes, iter.index,
+			radix_tree_tag_set(&tree->nodes, node_index,
 					   SSDFS_BTREE_NODE_TOWRITE_TAG);
 
 			ssdfs_btree_node_put(node);
@@ -710,6 +727,14 @@ int ssdfs_btree_flush_nolock(struct ssdfs_btree *tree)
 						SSDFS_BTREE_NODE_TOWRITE_TAG);
 				continue;
 			}
+
+			/*
+			 * The radix tree can be changed while the locks
+			 * are released. Resume the iteration from
+			 * the next index before releasing the locks.
+			 */
+			node_index = iter.index;
+			slot = radix_tree_iter_resume(slot, &iter);
 			spin_unlock(&tree->nodes_lock);
 
 			ssdfs_btree_node_get(node);
@@ -872,6 +897,14 @@ finish_check_update_req:
 						SSDFS_BTREE_NODE_TOWRITE_TAG);
 				continue;
 			}
+
+			/*
+			 * The radix tree can be changed while the locks
+			 * are released. Resume the iteration from
+			 * the next index before releasing the locks.
+			 */
+			node_index = iter.index;
+			slot = radix_tree_iter_resume(slot, &iter);
 			spin_unlock(&tree->nodes_lock);
 
 			ssdfs_btree_node_get(node);
@@ -922,7 +955,7 @@ finish_check_update_req:
 				ssdfs_btree_node_put(node);
 				SSDFS_ERR("fail to request commit log: "
 					  "node_id %llu, err %d\n",
-					  (u64)iter.index, err);
+					  (u64)node_index, err);
 				goto finish_flush_tree_nodes;
 			}
 
@@ -953,6 +986,14 @@ finish_check_update_req:
 						SSDFS_BTREE_NODE_TOWRITE_TAG);
 				continue;
 			}
+
+			/*
+			 * The radix tree can be changed while the locks
+			 * are released. Resume the iteration from
+			 * the next index before releasing the locks.
+			 */
+			node_index = iter.index;
+			slot = radix_tree_iter_resume(slot, &iter);
 			spin_unlock(&tree->nodes_lock);
 
 			ssdfs_btree_node_get(node);
@@ -1108,7 +1149,7 @@ clear_towrite_tag:
 			rcu_read_lock();
 			spin_lock(&tree->nodes_lock);
 
-			radix_tree_tag_clear(&tree->nodes, iter.index,
+			radix_tree_tag_clear(&tree->nodes, node_index,
 					     SSDFS_BTREE_NODE_TOWRITE_TAG);
 
 			ssdfs_btree_node_put(node);
@@ -1302,6 +1343,13 @@ int ssdfs_btree_destroy_node_range(struct ssdfs_btree *tree,
 			}
 		}
 
+		/*
+		 * The node is deleted from the radix tree below.
+		 * The deletion can free the radix tree's node that
+		 * iterator points on. Resume the iteration from
+		 * the next index before releasing the locks.
+		 */
+		slot = radix_tree_iter_resume(slot, &iter);
 		spin_unlock(&tree->nodes_lock);
 		rcu_read_unlock();
 
@@ -8897,6 +8945,7 @@ void ssdfs_check_btree_consistency(struct ssdfs_btree *tree)
 			break;
 		}
 
+		slot1 = radix_tree_iter_resume(slot1, &iter1);
 		rcu_read_unlock();
 
 		ssdfs_debug_btree_check_indexes(tree, node1);
@@ -9018,6 +9067,7 @@ void ssdfs_check_btree_consistency(struct ssdfs_btree *tree)
 				continue;
 			}
 
+			slot2 = radix_tree_iter_resume(slot2, &iter2);
 			rcu_read_unlock();
 
 			is_exist = is_ssdfs_btree_node_items_area_exist(node2);
