@@ -1072,6 +1072,8 @@ finish_fragment_correction:
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
 
+		ssdfs_maptbl_set_fragment_folios_dirty(tbl, fdesc);
+
 		mutex_lock(&tbl->bmap_lock);
 		atomic_set(&fdesc->state, SSDFS_MAPTBL_FRAG_DIRTY);
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1232,6 +1234,8 @@ int ssdfs_maptbl_correct_dirty_peb(struct ssdfs_peb_mapping_table *tbl,
 			  fdesc->start_leb, fdesc->lebs_count);
 #endif /* CONFIG_SSDFS_DEBUG */
 	}
+
+	ssdfs_maptbl_set_fragment_folios_dirty(tbl, fdesc);
 
 	mutex_lock(&tbl->bmap_lock);
 	atomic_set(&fdesc->state, SSDFS_MAPTBL_FRAG_DIRTY);
@@ -1974,6 +1978,8 @@ finish_fragment_correction:
 				  fdesc->start_leb, fdesc->lebs_count);
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
+
+		ssdfs_maptbl_set_fragment_folios_dirty(tbl, fdesc);
 
 		mutex_lock(&tbl->bmap_lock);
 		atomic_set(&fdesc->state, SSDFS_MAPTBL_FRAG_DIRTY);

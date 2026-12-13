@@ -1651,7 +1651,7 @@ int ssdfs_btree_node_ready_for_diff(struct ssdfs_btree_node *node)
 			peb_id = pebi->peb_id;
 			is_peb_exhausted = is_ssdfs_peb_exhausted(fsi, pebi);
 			is_peb_ready_to_exhaust =
-				is_ssdfs_peb_ready_to_exhaust(fsi, pebi);
+				is_ssdfs_peb_ready_to_exhaust(fsi, pebi, 0);
 			ssdfs_peb_current_log_unlock(pebi);
 			ssdfs_unlock_current_peb(pebc);
 

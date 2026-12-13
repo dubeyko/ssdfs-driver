@@ -118,6 +118,9 @@ int ssdfs_folio_array_clear_dirty_range(struct ssdfs_folio_array *array,
 					unsigned long start,
 					unsigned long end);
 int ssdfs_folio_array_clear_all_dirty_folios(struct ssdfs_folio_array *array);
+int ssdfs_folio_array_set_all_folios_dirty(struct ssdfs_folio_array *array);
+unsigned long
+ssdfs_folio_array_count_dirty_folios(struct ssdfs_folio_array *array);
 int ssdfs_folio_array_lookup_range(struct ssdfs_folio_array *array,
 				   unsigned long *start,
 				   unsigned long end,

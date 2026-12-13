@@ -792,6 +792,8 @@ int ssdfs_maptbl_define_fragment_info(struct ssdfs_fs_info *fsi,
 struct ssdfs_maptbl_fragment_desc *
 ssdfs_maptbl_get_fragment_descriptor(struct ssdfs_peb_mapping_table *tbl,
 				     u64 leb_id);
+void ssdfs_maptbl_set_fragment_folios_dirty(struct ssdfs_peb_mapping_table *tbl,
+				struct ssdfs_maptbl_fragment_desc *fdesc);
 void ssdfs_maptbl_set_fragment_dirty(struct ssdfs_peb_mapping_table *tbl,
 				     struct ssdfs_maptbl_fragment_desc *fdesc,
 				     u64 leb_id, u8 peb_type);

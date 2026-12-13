@@ -1261,6 +1261,23 @@ int ssdfs_maptbl_cache_find_leb(struct ssdfs_maptbl_cache *cache,
 
 	err = 0;
 
+	if (res->pebs[SSDFS_MAPTBL_MAIN_INDEX].state !=
+					SSDFS_MAPTBL_CACHE_ITEM_FOUND) {
+		/*
+		 * LEB is absent in the cache. The relation item
+		 * is searched only if the main item has been found.
+		 * So, the relation item keeps the unknown state.
+		 * For example, a metadata segment can contain
+		 * unmapped LEBs (not enough data to fill all
+		 * erase blocks of the segment).
+		 */
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("unable to find: leb_id %llu\n", leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+		err = -ENODATA;
+		goto finish_leb_id_search;
+	}
+
 	for (i = SSDFS_MAPTBL_MAIN_INDEX; i < SSDFS_MAPTBL_RELATION_MAX; i++) {
 		switch (res->pebs[i].state) {
 		case SSDFS_MAPTBL_CACHE_ITEM_FOUND:

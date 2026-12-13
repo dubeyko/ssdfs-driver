@@ -935,6 +935,96 @@ int ssdfs_folio_array_clear_all_dirty_folios(struct ssdfs_folio_array *array)
 EXPORT_SYMBOL_IF_KUNIT(ssdfs_folio_array_clear_all_dirty_folios);
 
 /*
+ * ssdfs_folio_array_set_all_folios_dirty() - set all allocated folios dirty
+ * @array: folio array object
+ *
+ * This method tries to set as dirty every allocated folio
+ * in the folio array.
+ *
+ * RETURN:
+ * [success] - count of folios that were set dirty.
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_folio_array_set_all_folios_dirty(struct ssdfs_folio_array *array)
+{
+	struct folio *folio;
+	unsigned long index;
+	int count = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!array);
+
+	SSDFS_DBG("array %p, state %#x\n",
+		  array,
+		  atomic_read(&array->state));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	switch (atomic_read(&array->state)) {
+	case SSDFS_FOLIO_ARRAY_CREATED:
+	case SSDFS_FOLIO_ARRAY_DIRTY:
+		/* expected state */
+		break;
+
+	default:
+		SSDFS_WARN("unexpected state %#x of folio array\n",
+			  atomic_read(&array->state));
+		return -ERANGE;
+	}
+
+	down_read(&array->lock);
+
+	xa_for_each(&array->xa, index, folio) {
+		xa_set_mark(&array->xa, index, SSDFS_FOLIO_ARRAY_DIRTY_MARK);
+		folio_set_dirty(folio);
+		count++;
+	}
+
+	if (count > 0)
+		atomic_set(&array->state, SSDFS_FOLIO_ARRAY_DIRTY);
+
+	up_read(&array->lock);
+
+	return count;
+}
+EXPORT_SYMBOL_IF_KUNIT(ssdfs_folio_array_set_all_folios_dirty);
+
+/*
+ * ssdfs_folio_array_count_dirty_folios() - count dirty folios
+ * @array: folio array object
+ *
+ * This method counts the dirty folios in the folio array.
+ * The xarray is walked under RCU, so the caller doesn't need
+ * to hold any lock. The result is a snapshot.
+ *
+ * RETURN:
+ * [success] - count of dirty folios.
+ */
+unsigned long
+ssdfs_folio_array_count_dirty_folios(struct ssdfs_folio_array *array)
+{
+	struct folio *folio;
+	unsigned long index;
+	unsigned long count = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!array);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (atomic_read(&array->state) != SSDFS_FOLIO_ARRAY_DIRTY)
+		return 0;
+
+	xa_for_each_marked(&array->xa, index, folio,
+			   SSDFS_FOLIO_ARRAY_DIRTY_MARK) {
+		count++;
+	}
+
+	return count;
+}
+EXPORT_SYMBOL_IF_KUNIT(ssdfs_folio_array_count_dirty_folios);
+
+/*
  * ssdfs_folio_array_lookup_range() - find folios for a requested tag
  * @array: folio array object
  * @start: pointer on start index value [in|out]

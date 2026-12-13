@@ -1901,6 +1901,22 @@ int ssdfs_maptbl_fragment_init(struct ssdfs_peb_container *pebc,
 
 	down_write(&fdesc->lock);
 
+	/*
+	 * Every fragment of mapping table has to describe
+	 * at least one LEB. Otherwise, the fragment's geometry
+	 * is calculated incorrectly (LEBs count underflow).
+	 */
+	if (((u64)area->portion_id * tbl->lebs_per_fragment) >=
+							tbl->lebs_count) {
+		err = -EIO;
+		SSDFS_ERR("fragment describes no LEBs: "
+			  "portion_id %u, lebs_per_fragment %u, "
+			  "lebs_count %llu\n",
+			  area->portion_id, tbl->lebs_per_fragment,
+			  tbl->lebs_count);
+		goto finish_fragment_init;
+	}
+
 	ssdfs_maptbl_fragment_desc_init(tbl, area, fdesc);
 
 	calculated = fdesc->lebtbl_pages;
@@ -3913,6 +3929,97 @@ finish_fragment_processing:
 }
 
 /*
+ * ssdfs_maptbl_fragment_folios() - number of memory folios in fragment
+ * @tbl: mapping table object
+ * @fdesc: fragment descriptor (can be NULL)
+ *
+ * The flush operation writes the dirty folios of fragment's
+ * folio array (in the range of tbl->fragment_folios). Every folio
+ * of the array is set dirty if fragment is dirty. So, the count of
+ * folios in the array is the size of fragment's flush. If fragment
+ * is not initialized yet, then the size is calculated by means of
+ * fragment's geometry.
+ */
+static inline
+u32 ssdfs_maptbl_fragment_folios(struct ssdfs_peb_mapping_table *tbl,
+				 struct ssdfs_maptbl_fragment_desc *fdesc)
+{
+	unsigned long folios;
+
+	if (!fdesc)
+		return tbl->fragment_folios;
+
+	folios = READ_ONCE(fdesc->array.folios_count);
+	if (folios == 0) {
+		folios = fdesc->lebtbl_pages;
+		folios += (u32)fdesc->stripe_pages * tbl->stripes_per_fragment;
+	}
+
+	return (u32)min_t(unsigned long, folios, tbl->fragment_folios);
+}
+
+/*
+ * ssdfs_maptbl_estimate_flush_blocks() - estimate flush size of maptbl's PEB
+ * @tbl: mapping table object
+ * @fragment_index: index of fragment
+ *
+ * This method estimates how many logical blocks the next flush
+ * operation of mapping table will write into the PEB that keeps
+ * the fragment. Every PEB of mapping table's segment keeps
+ * @fragments_per_peb sequential fragments. A dirty fragment is
+ * always flushed completely (all its folios are dirty).
+ * The estimation is the size of all dirty fragments of the PEB
+ * plus the margin of one fragment. The margin covers a clean
+ * fragment that can be dirtied during the flush operation
+ * (for example, by start of migration of mapping table's PEB).
+ * The upper bound of any flush is the size of all fragments
+ * of the PEB.
+ *
+ * RETURN: estimated count of logical blocks (0 if unknown).
+ */
+static
+u32 ssdfs_maptbl_estimate_flush_blocks(struct ssdfs_peb_mapping_table *tbl,
+					u32 fragment_index)
+{
+	struct ssdfs_maptbl_fragment_desc *fdesc;
+	u32 start_fragment, end_fragment;
+	u32 fragment_blocks;
+	u32 full_blocks = 0;
+	u32 flush_blocks = 0;
+	u32 i;
+
+	if (!tbl || tbl->fragments_per_peb == 0 ||
+	    fragment_index >= tbl->fragments_count)
+		return 0;
+
+	start_fragment = fragment_index;
+	start_fragment -= fragment_index % tbl->fragments_per_peb;
+	end_fragment = min_t(u32, start_fragment + tbl->fragments_per_peb,
+			     tbl->fragments_count);
+
+	for (i = start_fragment; i < end_fragment; i++) {
+		fdesc = ssdfs_maptbl_fragment_desc(tbl, i);
+		fragment_blocks = ssdfs_maptbl_fragment_folios(tbl, fdesc);
+
+		full_blocks += fragment_blocks;
+
+		if (fdesc &&
+		    atomic_read(&fdesc->state) == SSDFS_MAPTBL_FRAG_DIRTY)
+			flush_blocks += fragment_blocks;
+	}
+
+	/* margin: fragment can be dirtied during the flush */
+	flush_blocks += tbl->fragment_folios;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("fragment_index %u, full_blocks %u, flush_blocks %u\n",
+		  fragment_index, full_blocks, flush_blocks);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return min_t(u32, flush_blocks, full_blocks);
+}
+
+/*
  * __ssdfs_maptbl_prepare_migration() - issue prepare migration requests
  * @tbl: mapping table object
  * @fdesc: pointer on fragment descriptor
@@ -3941,6 +4048,7 @@ int __ssdfs_maptbl_prepare_migration(struct ssdfs_peb_mapping_table *tbl,
 	pgoff_t area_size, processed_folios;
 	u64 offset;
 	u16 seg_index;
+	u32 flush_blocks;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -4076,6 +4184,10 @@ int __ssdfs_maptbl_prepare_migration(struct ssdfs_peb_mapping_table *tbl,
 			}
 		}
 
+		flush_blocks = ssdfs_maptbl_estimate_flush_blocks(tbl,
+								  fragment_index);
+		pair1->req.private.flush_blocks = flush_blocks;
+
 		err = ssdfs_segment_prepare_migration_async(si,
 						SSDFS_REQ_ASYNC_NO_FREE,
 						&pair1->req);
@@ -4099,6 +4211,8 @@ int __ssdfs_maptbl_prepare_migration(struct ssdfs_peb_mapping_table *tbl,
 					goto finish_issue_prepare_migration_request;
 				}
 			}
+
+			pair2->req.private.flush_blocks = flush_blocks;
 
 			err = ssdfs_segment_prepare_migration_async(si,
 						SSDFS_REQ_ASYNC_NO_FREE,
@@ -6054,6 +6168,53 @@ ssdfs_maptbl_solve_pre_deleted_state(struct ssdfs_peb_mapping_table *tbl,
 }
 
 /*
+ * ssdfs_maptbl_set_fragment_folios_dirty() - set all folios of fragment dirty
+ * @tbl: mapping table object
+ * @fdesc: fragment descriptor
+ *
+ * Flush operation writes only dirty folios of the fragment.
+ * As a result, the clean folios of the fragment keep valid
+ * blocks in the source PEB of migrating mapping table's PEB
+ * and the migration cannot be finished. Also, the size of
+ * flush operation depends on what folios have been changed.
+ * This method sets dirty all folios of the fragment. Then,
+ * the flush operation always writes the whole fragment:
+ * (1) the size of flush is predictable (fragment's folios count),
+ * (2) the dirty fragment is moved completely into destination PEB
+ *     during migration.
+ *
+ * The caller has to hold tbl->tbl_lock. The dirty folios can be
+ * cleaned only by flush operation that holds tbl->tbl_lock
+ * exclusively. So, if fragment is dirty already, then all
+ * its folios have been set dirty already.
+ */
+void ssdfs_maptbl_set_fragment_folios_dirty(struct ssdfs_peb_mapping_table *tbl,
+					    struct ssdfs_maptbl_fragment_desc *fdesc)
+{
+	int res;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!tbl || !fdesc);
+	BUG_ON(!rwsem_is_locked(&tbl->tbl_lock));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (atomic_read(&fdesc->state) == SSDFS_MAPTBL_FRAG_DIRTY)
+		return;
+
+	res = ssdfs_folio_array_set_all_folios_dirty(&fdesc->array);
+	if (unlikely(res < 0)) {
+		SSDFS_WARN("fail to set folios dirty: "
+			   "fragment_id %u, err %d\n",
+			   fdesc->fragment_id, res);
+	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("fragment_id %u, dirty folios %d\n",
+		  fdesc->fragment_id, res);
+#endif /* CONFIG_SSDFS_DEBUG */
+}
+
+/*
  * ssdfs_maptbl_set_fragment_dirty() - set fragment as dirty
  * @tbl: pointer on mapping table object
  * @fdesc: fragment descriptor
@@ -6135,6 +6296,8 @@ void ssdfs_maptbl_set_fragment_dirty(struct ssdfs_peb_mapping_table *tbl,
 #endif /* CONFIG_SSDFS_DEBUG */
 		break;
 	}
+
+	ssdfs_maptbl_set_fragment_folios_dirty(tbl, fdesc);
 
 	mutex_lock(&tbl->bmap_lock);
 #ifdef CONFIG_SSDFS_DEBUG
@@ -6220,7 +6383,12 @@ int ssdfs_maptbl_convert_leb2peb(struct ssdfs_fs_info *fsi,
 		if (should_cache_peb_info(peb_type)) {
 			err = ssdfs_maptbl_cache_convert_leb2peb(cache, leb_id,
 								 pebr);
-			if (unlikely(err)) {
+			if (err == -ENODATA) {
+#ifdef CONFIG_SSDFS_DEBUG
+				SSDFS_DBG("LEB is not mapped: leb_id %llu\n",
+					  leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+			} else if (unlikely(err)) {
 				SSDFS_ERR("fail to convert LEB to PEB: "
 					  "leb_id %llu, err %d\n",
 					  leb_id, err);
@@ -6238,7 +6406,12 @@ int ssdfs_maptbl_convert_leb2peb(struct ssdfs_fs_info *fsi,
 		if (should_cache_peb_info(peb_type)) {
 			err = ssdfs_maptbl_cache_convert_leb2peb(cache, leb_id,
 								 pebr);
-			if (unlikely(err)) {
+			if (err == -ENODATA) {
+#ifdef CONFIG_SSDFS_DEBUG
+				SSDFS_DBG("LEB is not mapped: leb_id %llu\n",
+					  leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+			} else if (unlikely(err)) {
 				SSDFS_ERR("fail to convert LEB to PEB: "
 					  "leb_id %llu, err %d\n",
 					  leb_id, err);
@@ -6270,7 +6443,12 @@ int ssdfs_maptbl_convert_leb2peb(struct ssdfs_fs_info *fsi,
 		if (should_cache_peb_info(peb_type)) {
 			err = ssdfs_maptbl_cache_convert_leb2peb(cache, leb_id,
 								 pebr);
-			if (unlikely(err)) {
+			if (err == -ENODATA) {
+#ifdef CONFIG_SSDFS_DEBUG
+				SSDFS_DBG("LEB is not mapped: leb_id %llu\n",
+					  leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+			} else if (unlikely(err)) {
 				SSDFS_ERR("fail to convert LEB to PEB: "
 					  "leb_id %llu, err %d\n",
 					  leb_id, err);
@@ -6282,7 +6460,12 @@ int ssdfs_maptbl_convert_leb2peb(struct ssdfs_fs_info *fsi,
 		if (should_cache_peb_info(peb_type)) {
 			err = ssdfs_maptbl_cache_convert_leb2peb(cache, leb_id,
 								 pebr);
-			if (unlikely(err)) {
+			if (err == -ENODATA) {
+#ifdef CONFIG_SSDFS_DEBUG
+				SSDFS_DBG("LEB is not mapped: leb_id %llu\n",
+					  leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+			} else if (unlikely(err)) {
 				SSDFS_ERR("fail to convert LEB to PEB: "
 					  "leb_id %llu, err %d\n",
 					  leb_id, err);

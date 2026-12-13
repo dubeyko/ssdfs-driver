@@ -18640,8 +18640,20 @@ bool is_ssdfs_peb_exhausted(struct ssdfs_fs_info *fsi,
 	return is_exhausted;
 }
 
+/*
+ * is_ssdfs_peb_ready_to_exhaust() - check that PEB is ready to be exhausted
+ * @fsi: file system info object
+ * @pebi: pointer on PEB object
+ * @flush_blocks: expected size of the next flush in logical blocks (0 - unknown)
+ *
+ * The @flush_blocks is delivered by the START_MIGRATION_NOW request
+ * of mapping table. If the expected flush cannot fit into the PEB,
+ * then the PEB is ready to be exhausted and the migration should
+ * start before the flush.
+ */
 bool is_ssdfs_peb_ready_to_exhaust(struct ssdfs_fs_info *fsi,
-				   struct ssdfs_peb_info *pebi)
+				   struct ssdfs_peb_info *pebi,
+				   u32 flush_blocks)
 {
 	bool is_ready_to_exhaust = false;
 	u16 start_block;
@@ -18655,7 +18667,7 @@ bool is_ssdfs_peb_ready_to_exhaust(struct ssdfs_fs_info *fsi,
 	int migration_phase;
 
 #ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(!pebi || !pebi->pebc);
+	BUG_ON(!fsi || !pebi || !pebi->pebc);
 	BUG_ON(!mutex_is_locked(&pebi->current_log.lock));
 #endif /* CONFIG_SSDFS_DEBUG */
 
@@ -18720,11 +18732,17 @@ bool is_ssdfs_peb_ready_to_exhaust(struct ssdfs_fs_info *fsi,
 		if (available_for_data_blocks <= reserved_blocks) {
 			is_ready_to_exhaust = true;
 		} else {
-			u16 threshold = reserved_blocks * 2;
+			u32 threshold = (u32)reserved_blocks * 2;
+
+			if (flush_blocks > 0) {
+				threshold = max_t(u32, threshold,
+						  flush_blocks +
+						  min_partial_log_blocks);
+			}
 
 			available_for_data_blocks -= reserved_blocks;
 
-			if (available_for_data_blocks < threshold)
+			if ((u32)available_for_data_blocks < threshold)
 				is_ready_to_exhaust = true;
 			else
 				is_ready_to_exhaust = false;
@@ -18740,12 +18758,12 @@ bool is_ssdfs_peb_ready_to_exhaust(struct ssdfs_fs_info *fsi,
 	SSDFS_DBG("seg_id %llu, peb_id %llu, free_data_blocks %u, "
 		  "reserved_blocks %u, min_partial_log_blocks %u, "
 		  "blocks_per_peb %u, empty_blocks %d, "
-		  "is_ready_to_exhaust %#x\n",
+		  "flush_blocks %u, is_ready_to_exhaust %#x\n",
 		  pebi->pebc->parent_si->seg_id,
 		  pebi->peb_id, free_data_blocks,
 		  reserved_blocks, min_partial_log_blocks,
 		  blocks_per_peb, empty_blocks,
-		  is_ready_to_exhaust);
+		  flush_blocks, is_ready_to_exhaust);
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	return is_ready_to_exhaust;
@@ -21664,7 +21682,17 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 		err = -EAGAIN;
 		thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
 		goto finish_update_request_processing;
-	} else if (thread_state->has_migration_check_requested) {
+	} else if (thread_state->has_migration_check_requested &&
+		   (is_ssdfs_requests_queue_empty(&pebc->update_rq) ||
+		    is_full_log_ready(pebi))) {
+		/*
+		 * Migration stimulation can issue several migration
+		 * requests. All of them have to be stored into the log
+		 * before the commit. Otherwise, the rest requests
+		 * will be stored into the log that nobody commits
+		 * (for example, after the last flush of mapping table
+		 * during unmount).
+		 */
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
 		thread_state->req = NULL;
@@ -22798,6 +22826,7 @@ int ssdfs_process_start_migration_now_state(struct ssdfs_peb_container *pebc)
 	bool is_peb_ready_to_exhaust = false;
 	bool has_partial_empty_log = false;
 	bool migration_must_start = false;
+	u32 flush_blocks;
 	int state;
 	int err = 0;
 
@@ -22851,26 +22880,33 @@ int ssdfs_process_start_migration_now_state(struct ssdfs_peb_container *pebc)
 		goto finish_method;
 	}
 
+	if (thread_state->req)
+		flush_blocks = thread_state->req->private.flush_blocks;
+	else
+		flush_blocks = 0;
+
 	ssdfs_peb_current_log_lock(pebi);
 	is_peb_exhausted = is_ssdfs_peb_exhausted(fsi, pebi);
-	is_peb_ready_to_exhaust = is_ssdfs_peb_ready_to_exhaust(fsi, pebi);
+	is_peb_ready_to_exhaust = is_ssdfs_peb_ready_to_exhaust(fsi, pebi,
+								flush_blocks);
 	has_partial_empty_log = ssdfs_peb_has_partial_empty_log(fsi, pebi);
 	ssdfs_peb_current_log_unlock(pebi);
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("seg_id %llu, is_peb_exhausted %#x, "
-		  "is_peb_ready_to_exhaust %#x, "
-		  "has_partial_empty_log %#x\n",
-		  pebc->parent_si->seg_id,
-		  is_peb_exhausted, is_peb_ready_to_exhaust,
-		  has_partial_empty_log);
-#endif /* CONFIG_SSDFS_DEBUG */
 
 	migration_must_start = is_peb_exhausted;
 	if (!migration_must_start) {
 		migration_must_start =
 			is_peb_ready_to_exhaust && has_peb_migration_done(pebc);
 	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg_id %llu, is_peb_exhausted %#x, "
+		  "is_peb_ready_to_exhaust %#x, "
+		  "has_partial_empty_log %#x, "
+		  "migration_must_start %#x\n",
+		  pebc->parent_si->seg_id,
+		  is_peb_exhausted, is_peb_ready_to_exhaust,
+		  has_partial_empty_log, migration_must_start);
+#endif /* CONFIG_SSDFS_DEBUG */
 
 	if (migration_must_start) {
 		ssdfs_unlock_current_peb(pebc);
@@ -23250,9 +23286,9 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 		 * Requests in commit waiting list (and the current
 		 * request, if any) will be finished after the commit.
 		 */
-		thread_state->has_migration_check_requested = false;
 	} else if (thread_state->req != NULL &&
-		   !is_unmount_in_progress(si->fsi)) {
+		   (!is_unmount_in_progress(si->fsi) ||
+		    pebc->peb_type == SSDFS_MAPTBL_MAPTBL_PEB_TYPE)) {
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("req->private.class %#x, "
 			  "req->private.cmd %#x\n",
@@ -23273,8 +23309,22 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 			switch (thread_state->req->private.cmd) {
 			case SSDFS_SYNC_FS:
 			case SSDFS_FSYNC:
-				/* ignore this case */
-				goto make_log_commit;
+				/*
+				 * Mapping table is flushed by
+				 * SYNC_FS and unmount. Migration of
+				 * mapping table's PEB should be
+				 * stimulated in this case.
+				 */
+				switch (pebc->peb_type) {
+				case SSDFS_MAPTBL_MAPTBL_PEB_TYPE:
+					/* Try to stimulate the migration */
+					break;
+
+				default:
+					/* ignore this case */
+					goto make_log_commit;
+				}
+				break;
 
 			default:
 				/* Try to stimulate the migration */
@@ -23300,12 +23350,22 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 							thread_state->req);
 			thread_state->req = NULL;
 			goto finish_method;
-		} else {
-			thread_state->has_migration_check_requested = false;
 		}
 	}
 
 make_log_commit:
+	if (thread_state->has_migration_check_requested &&
+	    is_ssdfs_requests_queue_empty(&pebc->update_rq)) {
+		/*
+		 * All migration requests (issued by migration
+		 * stimulation) are in the log. Otherwise, keep
+		 * the flag (for example, the log is full) to
+		 * guarantee the commit of the next log after
+		 * the rest migration requests.
+		 */
+		thread_state->has_migration_check_requested = false;
+	}
+
 	err = ssdfs_prepare_current_segment_ids(fsi, cur_segs, size);
 	if (unlikely(err)) {
 		SSDFS_ERR("fail to prepare current segments IDs: "
@@ -23641,6 +23701,208 @@ int ssdfs_stimulate_migration(struct ssdfs_peb_info *pebi)
 }
 
 /*
+ * ssdfs_maptbl_peb_stimulate_migration() - stimulate migration of maptbl's PEB
+ * @pebi: pointer on PEB object (destination PEB of migration)
+ *
+ * The PEB of mapping table receives only the updates of dirty
+ * fragments. The not updated logical blocks of the source PEB stay
+ * valid and the migration cannot be finished. As a result, the
+ * destination PEB could be exhausted during the flush of mapping
+ * table. But the migration can be started or finished only
+ * in the start migration phase of mapping table's flush operation.
+ * This method checks that physical space of destination PEB is used
+ * for 50% at least. If so, then it moves all not updated (valid)
+ * logical blocks from the source PEB into the destination one.
+ * The source PEB has no valid blocks after it and the migration
+ * can be finished by the next flush of mapping table, while
+ * the destination PEB still has free space.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ENODATA    - no necessity or no free space to migrate blocks.
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_maptbl_peb_stimulate_migration(struct ssdfs_peb_info *pebi)
+{
+	static const int blk_types[] = {
+		SSDFS_BLK_VALID,
+		SSDFS_BLK_PRE_ALLOCATED,
+	};
+	struct ssdfs_fs_info *fsi;
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_segment_info *si;
+	struct ssdfs_peb_blk_bmap *peb_blkbmap;
+	u32 blocks_per_peb;
+	u16 start_block;
+	u16 reserved_blocks;
+	u16 min_partial_log_blocks;
+	int empty_blocks;
+	int available_blocks;
+	int src_used, prev_used;
+	u32 range_len;
+	u32 migrated = 0;
+	int i;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebi || !pebi->pebc || !pebi->pebc->parent_si);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	pebc = pebi->pebc;
+	si = pebc->parent_si;
+	fsi = si->fsi;
+
+	if (pebc->peb_type != SSDFS_MAPTBL_MAPTBL_PEB_TYPE) {
+		SSDFS_ERR("unexpected PEB type %#x\n", pebc->peb_type);
+		return -ERANGE;
+	}
+
+	if (atomic_read(&pebc->migration_state) != SSDFS_PEB_UNDER_MIGRATION)
+		return -ENODATA;
+
+	switch (atomic_read(&pebc->migration_phase)) {
+	case SSDFS_DST_PEB_RECEIVES_DATA:
+		/* continue logic */
+		break;
+
+	default:
+		/*
+		 * Source PEB is not exhausted yet:
+		 * it receives the data still.
+		 */
+		return -ENODATA;
+	}
+
+	if (pebc->peb_index >= si->blk_bmap.pebs_count || !si->blk_bmap.peb) {
+		SSDFS_ERR("invalid peb_index %u, pebs_count %u\n",
+			  pebc->peb_index, si->blk_bmap.pebs_count);
+		return -ERANGE;
+	}
+
+	peb_blkbmap = &si->blk_bmap.peb[pebc->peb_index];
+
+	ssdfs_peb_current_log_lock(pebi);
+	start_block = pebi->current_log.start_block;
+	reserved_blocks = pebi->current_log.reserved_blocks;
+	min_partial_log_blocks = ssdfs_peb_estimate_min_partial_log_pages(pebi);
+	ssdfs_peb_current_log_unlock(pebi);
+
+	blocks_per_peb = min_t(u32, fsi->leb_pages_capacity,
+				    fsi->peb_pages_capacity);
+	empty_blocks = (int)blocks_per_peb - start_block;
+
+	if ((u32)empty_blocks * 2 > blocks_per_peb) {
+		/*
+		 * Less than 50% of destination PEB is used.
+		 */
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("destination PEB has enough free space: "
+			  "seg %llu, peb_index %u, peb_id %llu, "
+			  "start_block %u, blocks_per_peb %u\n",
+			  si->seg_id, pebc->peb_index, pebi->peb_id,
+			  start_block, blocks_per_peb);
+#endif /* CONFIG_SSDFS_DEBUG */
+		return -ENODATA;
+	}
+
+	src_used = ssdfs_src_blk_bmap_get_used_pages(peb_blkbmap);
+	if (src_used < 0) {
+		SSDFS_ERR("fail to get used blocks of source PEB: "
+			  "seg %llu, peb_index %u, err %d\n",
+			  si->seg_id, pebc->peb_index, src_used);
+		return src_used;
+	} else if (src_used == 0) {
+		/* migration can be finished already */
+		return -ENODATA;
+	}
+
+	/*
+	 * Reserve the space for metadata of the current log
+	 * and for one more partial log of mapping table's flush.
+	 */
+	reserved_blocks = max_t(u16, reserved_blocks, min_partial_log_blocks);
+	available_blocks = empty_blocks - reserved_blocks -
+				min_partial_log_blocks;
+
+	if (available_blocks <= 0) {
+		SSDFS_DBG("no free space for migration: "
+			  "seg %llu, peb_index %u, peb_id %llu, "
+			  "empty_blocks %d, reserved_blocks %u, "
+			  "min_partial_log_blocks %u, src_used %d\n",
+			  si->seg_id, pebc->peb_index, pebi->peb_id,
+			  empty_blocks, reserved_blocks,
+			  min_partial_log_blocks, src_used);
+		return -ENODATA;
+	}
+
+	/*
+	 * Migrate all valid blocks of source PEB.
+	 * Then, the migration can be finished.
+	 */
+	range_len = min_t(u32, (u32)src_used, (u32)available_blocks);
+
+	if (range_len < (u32)src_used) {
+		SSDFS_DBG("unable to migrate all blocks: "
+			  "seg %llu, peb_index %u, peb_id %llu, "
+			  "src_used %d, available_blocks %d\n",
+			  si->seg_id, pebc->peb_index, pebi->peb_id,
+			  src_used, available_blocks);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(blk_types); i++) {
+		while (migrated < range_len && src_used > 0) {
+			prev_used = src_used;
+
+			err = ssdfs_peb_prepare_range_migration(pebc,
+							range_len - migrated,
+							blk_types[i]);
+			if (err == -ENODATA) {
+				err = 0;
+				break;
+			} else if (unlikely(err)) {
+				SSDFS_ERR("fail to migrate blocks: "
+					  "seg %llu, peb_index %u, "
+					  "blk_type %#x, err %d\n",
+					  si->seg_id, pebc->peb_index,
+					  blk_types[i], err);
+				return err;
+			}
+
+			src_used =
+			    ssdfs_src_blk_bmap_get_used_pages(peb_blkbmap);
+			if (src_used < 0) {
+				err = src_used;
+				SSDFS_ERR("fail to get used blocks: "
+					  "seg %llu, peb_index %u, err %d\n",
+					  si->seg_id, pebc->peb_index, err);
+				return err;
+			}
+
+			if (src_used >= prev_used) {
+				/* no progress */
+				break;
+			}
+
+			migrated += prev_used - src_used;
+		}
+	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("seg %llu, peb_index %u, peb_id %llu, "
+		  "start_block %u, blocks_per_peb %u, "
+		  "range_len %u, migrated %u, src_used %d\n",
+		  si->seg_id, pebc->peb_index, pebi->peb_id,
+		  start_block, blocks_per_peb,
+		  range_len, migrated, src_used);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return migrated > 0 ? 0 : -ENODATA;
+}
+
+/*
  * ssdfs_process_check_migration_state() - stimulate migration
  * @pebc: pointer on PEB container
  *
@@ -23702,14 +23964,26 @@ int ssdfs_process_check_migration_state(struct ssdfs_peb_container *pebc)
 	case SSDFS_UNMOUNT_MAPTBL_UNDER_FLUSH:
 	case SSDFS_UNMOUNT_COMMIT_SUPERBLOCK:
 	case SSDFS_UNMOUNT_DESTROY_METADATA:
+		switch (pebc->peb_type) {
+		case SSDFS_MAPTBL_MAPTBL_PEB_TYPE:
+			/*
+			 * Mapping table is flushed during unmount.
+			 * Migration of mapping table's PEB should
+			 * be stimulated to be finished in time.
+			 */
+			break;
+
+		default:
 #ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("File system is frozen or unmounting: "
-			  "don't stimulate migration: "
-			  "seg_id %llu, peb_index %u\n",
-			  pebc->parent_si->seg_id,
-			  pebc->peb_index);
+			SSDFS_DBG("File system is frozen or unmounting: "
+				  "don't stimulate migration: "
+				  "seg_id %llu, peb_index %u\n",
+				  pebc->parent_si->seg_id,
+				  pebc->peb_index);
 #endif /* CONFIG_SSDFS_DEBUG */
-		goto finish_check_migration_need;
+			goto finish_check_migration_need;
+		}
+		break;
 
 	default:
 		/* continue logic */
@@ -23729,7 +24003,10 @@ int ssdfs_process_check_migration_state(struct ssdfs_peb_container *pebc)
 			goto finish_method;
 		}
 
-		err = ssdfs_stimulate_migration(pebi);
+		if (pebc->peb_type == SSDFS_MAPTBL_MAPTBL_PEB_TYPE)
+			err = ssdfs_maptbl_peb_stimulate_migration(pebi);
+		else
+			err = ssdfs_stimulate_migration(pebi);
 		ssdfs_peb_container_unlock(pebc);
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL

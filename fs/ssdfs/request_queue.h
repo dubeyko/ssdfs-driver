@@ -167,6 +167,7 @@ struct ssdfs_logical_extent {
  * @refs_count: reference counter
  * @flags: request flags
  * @block_size: block size in bytes
+ * @flush_blocks: number of blocks expected to flush
  * @wait_queue: queue for result waiting
  */
 struct ssdfs_request_internal_data {
@@ -177,6 +178,7 @@ struct ssdfs_request_internal_data {
 	atomic_t refs_count;
 	u32 flags;
 	u32 block_size;
+	u32 flush_blocks;
 	wait_queue_head_t wait_queue;
 };
 

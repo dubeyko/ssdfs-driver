@@ -607,6 +607,7 @@ u32 ssdfs_request_rest_bytes(struct ssdfs_peb_info *pebi,
 bool is_ssdfs_peb_exhausted(struct ssdfs_fs_info *fsi,
 			    struct ssdfs_peb_info *pebi);
 bool is_ssdfs_peb_ready_to_exhaust(struct ssdfs_fs_info *fsi,
-				   struct ssdfs_peb_info *pebi);
+				   struct ssdfs_peb_info *pebi,
+				   u32 flush_blocks);
 
 #endif /* _SSDFS_PEB_H */
