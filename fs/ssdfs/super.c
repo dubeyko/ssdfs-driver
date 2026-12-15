@@ -994,10 +994,70 @@ static struct inode *ssdfs_nfs_get_inode(struct super_block *sb,
 	return inode;
 }
 
+/*
+ * struct ssdfs_fid64 - file handle with 64-bit inode numbers
+ * @ino: inode ID
+ * @gen: inode generation
+ * @parent_ino: parent inode ID (FILEID_INO64_GEN_PARENT only)
+ * @parent_gen: parent inode generation (FILEID_INO64_GEN_PARENT only)
+ */
+struct ssdfs_fid64 {
+	u64 ino;
+	u32 gen;
+	u64 parent_ino;
+	u32 parent_gen;
+} __packed;
+
+#define SSDFS_FID64_LEN \
+	(offsetof(struct ssdfs_fid64, parent_ino) / sizeof(u32))
+#define SSDFS_FID64_PARENT_LEN \
+	(sizeof(struct ssdfs_fid64) / sizeof(u32))
+
+/*
+ * SSDFS inode IDs are 64-bit, so generic_encode_ino32_fh() can't be used.
+ * The VFS calls ->encode_fh() unconditionally (name_to_handle_at(),
+ * fanotify, overlayfs, NFS export), so it must be defined.
+ */
+static int ssdfs_encode_fh(struct inode *inode, __u32 *fh, int *max_len,
+			   struct inode *parent)
+{
+	struct ssdfs_fid64 *fid = (struct ssdfs_fid64 *)fh;
+	int len = parent ? SSDFS_FID64_PARENT_LEN : SSDFS_FID64_LEN;
+
+	if (*max_len < len) {
+		*max_len = len;
+		return FILEID_INVALID;
+	}
+
+	fid->ino = inode->i_ino;
+	fid->gen = inode->i_generation;
+
+	if (parent) {
+		fid->parent_ino = parent->i_ino;
+		fid->parent_gen = parent->i_generation;
+	}
+
+	*max_len = len;
+	return parent ? FILEID_INO64_GEN_PARENT : FILEID_INO64_GEN;
+}
+
 static struct dentry *ssdfs_fh_to_dentry(struct super_block *sb,
 					 struct fid *fid,
 					 int fh_len, int fh_type)
 {
+	struct ssdfs_fid64 *fid64 = (struct ssdfs_fid64 *)fid;
+
+	switch (fh_type) {
+	case FILEID_INO64_GEN:
+	case FILEID_INO64_GEN_PARENT:
+		if (fh_len < SSDFS_FID64_LEN)
+			return NULL;
+		return d_obtain_alias(ssdfs_nfs_get_inode(sb, fid64->ino,
+							  fid64->gen));
+	default:
+		break;
+	}
+
 	return generic_fh_to_dentry(sb, fid, fh_len, fh_type,
 				    ssdfs_nfs_get_inode);
 }
@@ -1006,6 +1066,21 @@ static struct dentry *ssdfs_fh_to_parent(struct super_block *sb,
 					 struct fid *fid,
 					 int fh_len, int fh_type)
 {
+	struct ssdfs_fid64 *fid64 = (struct ssdfs_fid64 *)fid;
+
+	switch (fh_type) {
+	case FILEID_INO64_GEN_PARENT:
+		if (fh_len < SSDFS_FID64_PARENT_LEN)
+			return NULL;
+		return d_obtain_alias(ssdfs_nfs_get_inode(sb,
+							  fid64->parent_ino,
+							  fid64->parent_gen));
+	case FILEID_INO64_GEN:
+		return NULL;
+	default:
+		break;
+	}
+
 	return generic_fh_to_parent(sb, fid, fh_len, fh_type,
 				    ssdfs_nfs_get_inode);
 }
@@ -1027,6 +1102,7 @@ static struct dentry *ssdfs_get_parent(struct dentry *child)
 }
 
 static const struct export_operations ssdfs_export_ops = {
+	.encode_fh	= ssdfs_encode_fh,
 	.get_parent	= ssdfs_get_parent,
 	.fh_to_dentry	= ssdfs_fh_to_dentry,
 	.fh_to_parent	= ssdfs_fh_to_parent,
