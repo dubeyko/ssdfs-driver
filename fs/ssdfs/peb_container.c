@@ -2995,6 +2995,7 @@ int ssdfs_peb_container_create(struct ssdfs_fs_info *fsi,
 	atomic_set(&pebc->migration_phase, SSDFS_PEB_MIGRATION_STATUS_UNKNOWN);
 	atomic_set(&pebc->items_state, SSDFS_PEB_CONTAINER_EMPTY);
 	atomic_set(&pebc->shared_free_dst_blks, 0);
+	atomic_set(&pebc->migration_reqs, 0);
 	init_waitqueue_head(&pebc->migration_wq);
 	init_rwsem(&pebc->lock);
 	atomic_set(&pebc->dst_peb_refs, 0);

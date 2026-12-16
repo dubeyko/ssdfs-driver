@@ -11707,6 +11707,9 @@ int ssdfs_process_update_request(struct ssdfs_peb_info *pebi,
 			BUG();
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
+
+		/* the request will not be returned into the queue */
+		ssdfs_peb_forget_migration_request(pebi->pebc);
 		break;
 
 	case SSDFS_MIGRATE_PRE_ALLOC_PAGE:
@@ -11728,6 +11731,9 @@ int ssdfs_process_update_request(struct ssdfs_peb_info *pebi,
 			BUG();
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
+
+		/* the request will not be returned into the queue */
+		ssdfs_peb_forget_migration_request(pebi->pebc);
 		break;
 
 	case SSDFS_MIGRATE_FRAGMENT:
@@ -11749,6 +11755,9 @@ int ssdfs_process_update_request(struct ssdfs_peb_info *pebi,
 			BUG();
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
+
+		/* the request will not be returned into the queue */
+		ssdfs_peb_forget_migration_request(pebi->pebc);
 		break;
 
 	default:
@@ -18353,6 +18362,22 @@ void ssdfs_add_request_to_commit_wait_list(struct ssdfs_peb_container *pebc,
 }
 
 /*
+ * has_commit_waiting_requests() - check that requests wait the log commit
+ * @pebc: pointer on PEB container
+ *
+ * The requests in the commit waiting list have been processed already
+ * but they are finished only after the log commit.
+ */
+static inline
+bool has_commit_waiting_requests(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_thread_state *thread_state;
+
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+	return !list_empty(&thread_state->commit_wait_reqs);
+}
+
+/*
  * ssdfs_finish_commit_waiting_requests() - finish requests waiting commit
  * @pebc: pointer on PEB container
  * @wait: wait queue head
@@ -19532,6 +19557,8 @@ int ssdfs_process_error_state(struct ssdfs_peb_container *pebc,
 
 	/* log will be never committed: don't keep waiters forever */
 	ssdfs_finish_commit_waiting_requests(pebc, wait_queue, -EROFS);
+	atomic_set(&pebc->migration_reqs, 0);
+	thread_state->has_migration_check_requested = false;
 
 	if (have_flush_requests(pebc)) {
 		ssdfs_requests_queue_remove_all(pebc->parent_si->fsi,
@@ -20504,6 +20531,8 @@ int ssdfs_process_check_stop_state(struct ssdfs_peb_container *pebc)
 								  size);
 		}
 finish_commit:
+		ssdfs_finish_commit_waiting_requests(pebc,
+				&si->wait_queue[SSDFS_PEB_FLUSH_THREAD], err);
 		ssdfs_peb_current_log_unlock(pebi);
 		ssdfs_unlock_current_peb(pebc);
 
@@ -20708,7 +20737,17 @@ int ssdfs_process_get_update_request_state(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	if (is_ssdfs_requests_queue_empty(&pebc->update_rq)) {
-		if (have_flush_requests(pebc)) {
+		if (thread_state->has_migration_check_requested ||
+		    has_commit_waiting_requests(pebc)) {
+			/*
+			 * The log commit has been postponed for
+			 * migration stimulation. All issued migration
+			 * requests have been processed. Don't process
+			 * any other requests before the commit.
+			 */
+			thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
+			goto finish_method;
+		} else if (have_flush_requests(pebc)) {
 			thread_state->state =
 				SSDFS_FLUSH_THREAD_GET_CREATE_REQUEST;
 			goto finish_method;
@@ -21600,6 +21639,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 				ssdfs_finish_flush_request(pebc,
 							   thread_state->req,
 							   wait_queue, err);
+				thread_state->req = NULL;
 
 				err = -EAGAIN;
 				thread_state->state =
@@ -21623,6 +21663,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 				ssdfs_finish_flush_request(pebc,
 							   thread_state->req,
 							   wait_queue, err);
+				thread_state->req = NULL;
 
 				err = -EAGAIN;
 				thread_state->state =
@@ -21636,6 +21677,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 				ssdfs_finish_flush_request(pebc,
 							   thread_state->req,
 							   wait_queue, err);
+				thread_state->req = NULL;
 
 				err = -EAGAIN;
 				thread_state->state =
@@ -21656,6 +21698,7 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 							   thread_state->req,
 							   wait_queue,
 							   err);
+				thread_state->req = NULL;
 
 				state = atomic_read(&pebi->current_log.state);
 				if (state == SSDFS_LOG_COMMITTED) {
@@ -21682,22 +21725,31 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 		err = -EAGAIN;
 		thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
 		goto finish_update_request_processing;
-	} else if (thread_state->has_migration_check_requested &&
-		   (is_ssdfs_requests_queue_empty(&pebc->update_rq) ||
-		    is_full_log_ready(pebi))) {
+	} else if (thread_state->has_migration_check_requested) {
 		/*
 		 * Migration stimulation can issue several migration
 		 * requests. All of them have to be stored into the log
 		 * before the commit. Otherwise, the rest requests
 		 * will be stored into the log that nobody commits
 		 * (for example, after the last flush of mapping table
-		 * during unmount).
+		 * during unmount). The log commit has been postponed
+		 * for the stimulation only. So, the flush thread must
+		 * not process any other requests (and must not wait
+		 * new ones) but it has to commit the log right after
+		 * the last migration request.
 		 */
 		ssdfs_finish_flush_request(pebc, thread_state->req,
 					   wait_queue, err);
 		thread_state->req = NULL;
 		err = -EAGAIN;
-		thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
+
+		if (!has_peb_migration_requests(pebc) ||
+		    is_full_log_ready(pebi)) {
+			thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
+		} else {
+			thread_state->state =
+				SSDFS_FLUSH_THREAD_GET_UPDATE_REQUEST;
+		}
 		goto finish_update_request_processing;
 	} else if (is_full_log_ready(pebi)) {
 		err = -EAGAIN;
@@ -23355,13 +23407,17 @@ int ssdfs_process_commit_log_state(struct ssdfs_peb_container *pebc)
 
 make_log_commit:
 	if (thread_state->has_migration_check_requested &&
-	    is_ssdfs_requests_queue_empty(&pebc->update_rq)) {
+	    (!has_peb_migration_requests(pebc) ||
+	     is_ssdfs_requests_queue_empty(&pebc->update_rq))) {
 		/*
 		 * All migration requests (issued by migration
 		 * stimulation) are in the log. Otherwise, keep
 		 * the flag (for example, the log is full) to
 		 * guarantee the commit of the next log after
-		 * the rest migration requests.
+		 * the rest migration requests. The migration
+		 * request can be accounted but not added into
+		 * the queue yet (GC thread). Don't wait it,
+		 * if the queue is empty.
 		 */
 		thread_state->has_migration_check_requested = false;
 	}
@@ -24003,10 +24059,11 @@ int ssdfs_process_check_migration_state(struct ssdfs_peb_container *pebc)
 			goto finish_method;
 		}
 
-		if (pebc->peb_type == SSDFS_MAPTBL_MAPTBL_PEB_TYPE)
+		if (pebc->peb_type == SSDFS_MAPTBL_MAPTBL_PEB_TYPE) {
 			err = ssdfs_maptbl_peb_stimulate_migration(pebi);
-		else
+		} else {
 			err = ssdfs_stimulate_migration(pebi);
+		}
 		ssdfs_peb_container_unlock(pebc);
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
@@ -24025,6 +24082,16 @@ int ssdfs_process_check_migration_state(struct ssdfs_peb_container *pebc)
 			goto finish_method;
 		}
 
+		if (!has_peb_migration_requests(pebc)) {
+			/* no migration requests: commit the log */
+			thread_state->state = SSDFS_FLUSH_THREAD_COMMIT_LOG;
+			goto finish_method;
+		}
+
+		/*
+		 * Store only the issued migration requests into
+		 * the current log and commit it after the last one.
+		 */
 		thread_state->state = SSDFS_FLUSH_THREAD_GET_UPDATE_REQUEST;
 	} else {
 finish_check_migration_need:

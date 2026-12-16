@@ -131,6 +131,7 @@ struct ssdfs_thread_state {
  * @threads: PEB container's threads array
  * @read_rq: read requests queue
  * @update_rq: update requests queue
+ * @migration_reqs: number of queued but not processed migration requests
  * @crq_ptr_lock: lock of pointer on create requests queue
  * @create_rq: pointer on shared new page requests queue
  * @fsck_rq: online FSCK requests queue
@@ -167,6 +168,7 @@ struct ssdfs_peb_container {
 
 	/* Update requests queue */
 	struct ssdfs_requests_queue update_rq;
+	atomic_t migration_reqs;
 
 	spinlock_t pending_lock;
 	u32 pending_updated_user_data_pages;
@@ -230,6 +232,61 @@ bool is_peb_container_empty(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	return atomic_read(&pebc->items_state) == SSDFS_PEB_CONTAINER_EMPTY;
+}
+
+/*
+ * ssdfs_peb_account_migration_request() - account migration request
+ * @pebc: pointer on PEB container
+ *
+ * Every migration request (SSDFS_MIGRATE_RANGE,
+ * SSDFS_MIGRATE_PRE_ALLOC_PAGE, SSDFS_MIGRATE_FRAGMENT) is accounted
+ * before adding it into the update queue. After migration stimulation,
+ * the flush thread processes the accounted requests and commits
+ * the log after the last one.
+ */
+static inline
+void ssdfs_peb_account_migration_request(struct ssdfs_peb_container *pebc)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebc);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	atomic_inc(&pebc->migration_reqs);
+}
+
+/*
+ * ssdfs_peb_forget_migration_request() - forget migration request
+ * @pebc: pointer on PEB container
+ *
+ * The migration request has been processed by flush thread
+ * or it has not been added into the update queue.
+ */
+static inline
+void ssdfs_peb_forget_migration_request(struct ssdfs_peb_container *pebc)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebc);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (atomic_dec_if_positive(&pebc->migration_reqs) < 0) {
+		SSDFS_ERR("unexpected migration request: "
+			  "peb_type %#x, peb_index %u\n",
+			  pebc->peb_type, pebc->peb_index);
+	}
+}
+
+/*
+ * has_peb_migration_requests() - check unprocessed migration requests
+ * @pebc: pointer on PEB container
+ */
+static inline
+bool has_peb_migration_requests(struct ssdfs_peb_container *pebc)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebc);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return atomic_read(&pebc->migration_reqs) > 0;
 }
 
 /*

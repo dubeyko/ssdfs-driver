@@ -624,8 +624,11 @@ repeat_valid_blocks_processing:
 	req->result.processed_blks = 0;
 	atomic_set(&req->result.state, SSDFS_UNKNOWN_REQ_RESULT);
 
+	ssdfs_peb_account_migration_request(pebc);
+
 	err = ssdfs_segment_migrate_range_async(si, req);
 	if (unlikely(err)) {
+		ssdfs_peb_forget_migration_request(pebc);
 		SSDFS_ERR("fail to migrate range: err %d\n",
 			  err);
 		goto fail_process_valid_blocks;
@@ -815,6 +818,8 @@ int ssdfs_peb_migrate_pre_alloc_blocks_range(struct ssdfs_segment_info *si,
 		req->result.processed_blks = 0;
 		atomic_set(&req->result.state, SSDFS_UNKNOWN_REQ_RESULT);
 
+		ssdfs_peb_account_migration_request(pebc);
+
 		if (has_data) {
 			err = ssdfs_segment_migrate_fragment_async(si, req);
 		} else {
@@ -823,6 +828,7 @@ int ssdfs_peb_migrate_pre_alloc_blocks_range(struct ssdfs_segment_info *si,
 		}
 
 		if (unlikely(err)) {
+			ssdfs_peb_forget_migration_request(pebc);
 			SSDFS_ERR("fail to migrate pre-alloc folio: "
 				  "logical_blk %u, err %d\n",
 				  logical_blk, err);
