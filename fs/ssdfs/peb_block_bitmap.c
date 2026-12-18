@@ -208,13 +208,17 @@ finish_check_block_bmap:
  * ssdfs_peb_blk_bmap_create() - construct PEB's block bitmap
  * @parent: parent segment's block bitmap
  * @peb_index: PEB's index in segment's array
- * @items_count: count of described items
+ * @items_count: count of described items (logical blocks of segment)
  * @flag: define necessity to allocate memory
  * @init_flag: definition of block bitmap's creation state
  * @init_state: block state is used during initialization
  *
  * This function tries to create the source and destination block
- * bitmap objects.
+ * bitmap objects. Block bitmap describes all logical blocks of
+ * segment (@items_count) because any logical block can be stored
+ * into any PEB of segment. But PEB can store only @pages_per_peb
+ * blocks. So, allocation pool and capacity of PEB are equal to
+ * @pages_per_peb (until block bitmap inflation).
  *
  * RETURN:
  * [success]
@@ -272,7 +276,7 @@ int ssdfs_peb_blk_bmap_create(struct ssdfs_segment_blk_bmap *parent,
 	atomic_set(&bmap->peb_valid_blks, 0);
 	atomic_set(&bmap->peb_invalid_blks, 0);
 	atomic_set(&bmap->peb_free_blks, 0);
-	atomic_set(&bmap->peb_blks_capacity, items_count);
+	atomic_set(&bmap->peb_blks_capacity, bmap->pages_per_peb);
 
 	atomic_set(&bmap->buffers_state, SSDFS_PEB_BMAP_BUFFERS_EMPTY);
 	init_rwsem(&bmap->lock);
@@ -280,7 +284,7 @@ int ssdfs_peb_blk_bmap_create(struct ssdfs_segment_blk_bmap *parent,
 
 	err = ssdfs_block_bmap_create(fsi,
 				      &bmap->buffer[SSDFS_PEB_BLK_BMAP1],
-				      items_count, items_count,
+				      items_count, bmap->pages_per_peb,
 				      init_flag, init_state);
 	if (unlikely(err)) {
 		SSDFS_ERR("fail to create source block bitmap: "
@@ -293,7 +297,7 @@ int ssdfs_peb_blk_bmap_create(struct ssdfs_segment_blk_bmap *parent,
 
 	err = ssdfs_block_bmap_create(fsi,
 				      &bmap->buffer[SSDFS_PEB_BLK_BMAP2],
-				      items_count, items_count,
+				      items_count, bmap->pages_per_peb,
 				      SSDFS_BLK_BMAP_CREATE,
 				      SSDFS_BLK_FREE);
 	if (unlikely(err)) {
@@ -304,8 +308,8 @@ int ssdfs_peb_blk_bmap_create(struct ssdfs_segment_blk_bmap *parent,
 	}
 
 	if (init_flag == SSDFS_BLK_BMAP_CREATE) {
-		atomic_set(&bmap->peb_free_blks, items_count);
-		atomic_add(items_count, &parent->seg_free_blks);
+		atomic_set(&bmap->peb_free_blks, bmap->pages_per_peb);
+		atomic_add(bmap->pages_per_peb, &parent->seg_free_blks);
 
 #ifdef CONFIG_SSDFS_DEBUG
 		BUG_ON(atomic_read(&parent->seg_free_blks) < 0);
@@ -650,7 +654,11 @@ int ssdfs_peb_blk_bmap_init(struct ssdfs_peb_blk_bmap *bmap,
 		goto fail_define_pages_count;
 	}
 
-	blks_capacity = blk_bmap->items_capacity;
+	/*
+	 * Block bitmap describes all logical blocks of segment.
+	 * Allocation pool is the number of blocks that PEB can store.
+	 */
+	blks_capacity = blk_bmap->allocation_pool;
 
 	down_write(&bmap->modification_lock);
 	if (blks_capacity > atomic_read(&bmap->peb_blks_capacity))
@@ -4923,6 +4931,8 @@ int ssdfs_peb_blk_bmap_start_migration(struct ssdfs_peb_blk_bmap *bmap)
 	int free_blks = 0;
 	int invalid_blks;
 	int used_blks;
+	size_t items_capacity;
+	size_t allocation_pool;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -5053,8 +5063,19 @@ init_failed:
 		goto finish_block_bitmap_preparation;
 	}
 
+	/*
+	 * Destination block bitmap should describe the same
+	 * logical blocks as source one. But destination PEB
+	 * can store only @peb_blks_capacity blocks.
+	 */
+	items_capacity = max_t(size_t,
+				bmap->buffer[buffer_index].items_capacity,
+				bmap->src->items_capacity);
+	allocation_pool = min_t(size_t, items_capacity,
+				atomic_read(&bmap->peb_blks_capacity));
+
 	err = ssdfs_block_bmap_clean(&bmap->buffer[buffer_index],
-				     atomic_read(&bmap->peb_blks_capacity));
+				     items_capacity);
 	if (unlikely(err == -ENOENT)) {
 		err = -ERANGE;
 		SSDFS_WARN("unable to clean block bitmap: "
@@ -5065,6 +5086,15 @@ init_failed:
 		SSDFS_ERR("fail to clean block bitmap: "
 			  "peb_index %u\n",
 			  bmap->peb_index);
+		goto finish_block_bitmap_preparation;
+	}
+
+	err = ssdfs_block_bmap_set_allocation_pool(&bmap->buffer[buffer_index],
+						   allocation_pool);
+	if (unlikely(err)) {
+		SSDFS_ERR("fail to set allocation pool: "
+			  "peb_index %u, allocation_pool %zu, err %d\n",
+			  bmap->peb_index, allocation_pool, err);
 		goto finish_block_bitmap_preparation;
 	}
 

@@ -4812,6 +4812,73 @@ int ssdfs_block_bmap_get_allocation_pool(struct ssdfs_block_bmap *blk_bmap)
 EXPORT_SYMBOL_IF_KUNIT(ssdfs_block_bmap_get_allocation_pool);
 
 /*
+ * ssdfs_block_bmap_set_allocation_pool() - set allocation pool
+ * @blk_bmap: pointer on block bitmap
+ * @allocation_pool: number of items available for allocation
+ *
+ * Block bitmap can describe more items (@items_capacity) than
+ * the number of blocks that can be allocated. For example, PEB's
+ * block bitmap describes all logical blocks of segment but PEB
+ * is able to store only a part of them.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input value.
+ * %-ENOENT     - block bitmap doesn't initialized.
+ * %-ERANGE     - allocation pool is too small or too big.
+ */
+int ssdfs_block_bmap_set_allocation_pool(struct ssdfs_block_bmap *blk_bmap,
+					 size_t allocation_pool)
+{
+	u32 used_items;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!blk_bmap);
+
+	if (!mutex_is_locked(&blk_bmap->lock)) {
+		SSDFS_WARN("block bitmap mutex should be locked\n");
+		return -EINVAL;
+	}
+
+	SSDFS_DBG("blk_bmap %p, allocation_pool %zu, items_capacity %zu\n",
+		  blk_bmap, allocation_pool, blk_bmap->items_capacity);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (unlikely(!blk_bmap)) {
+		SSDFS_ERR("fail to set allocation pool: "
+			  "blk_bmap %p\n",
+			  blk_bmap);
+		return -EINVAL;
+	}
+
+	if (!is_block_bmap_initialized(blk_bmap)) {
+		SSDFS_WARN("block bitmap hasn't been initialized\n");
+		return -ENOENT;
+	}
+
+	used_items = blk_bmap->used_blks + blk_bmap->metadata_items +
+			blk_bmap->invalid_blks;
+
+	if (allocation_pool == 0 ||
+	    allocation_pool > blk_bmap->items_capacity ||
+	    allocation_pool < used_items) {
+		SSDFS_ERR("invalid allocation pool: "
+			  "allocation_pool %zu, items_capacity %zu, "
+			  "used_items %u\n",
+			  allocation_pool, blk_bmap->items_capacity,
+			  used_items);
+		return -ERANGE;
+	}
+
+	blk_bmap->allocation_pool = allocation_pool;
+
+	return 0;
+}
+EXPORT_SYMBOL_IF_KUNIT(ssdfs_block_bmap_set_allocation_pool);
+
+/*
  * ssdfs_block_bmap_get_metadata_pages() - get metadata pages
  * @blk_bmap: pointer on block bitmap
  *

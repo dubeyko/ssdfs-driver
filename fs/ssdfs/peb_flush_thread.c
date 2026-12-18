@@ -506,6 +506,11 @@ int ssdfs_peb_blk_bmap_reserved_bytes(struct ssdfs_peb_info *pebi)
 
 	peb_blk_bmap = &seg_blk_bmap->peb[pebi->peb_index];
 	pages_per_peb = atomic_read(&peb_blk_bmap->peb_blks_capacity);
+	/*
+	 * Block bitmap describes all logical blocks of segment.
+	 * So, it can contain more items than PEB's capacity.
+	 */
+	pages_per_peb = max_t(u32, pages_per_peb, seg_blk_bmap->pages_per_seg);
 
 	switch (atomic_read(&pebc->migration_state)) {
 	case SSDFS_PEB_MIGRATION_PREPARATION:
@@ -2193,8 +2198,16 @@ int ssdfs_peb_store_data_block_fragment(struct ssdfs_peb_info *pebi,
 						  index, size);
 		if (IS_ERR_OR_NULL(folio)) {
 			err = (folio == NULL ? -ERANGE : PTR_ERR(folio));
-			SSDFS_ERR("fail to get folio %lu for area %#x\n",
-				  index, type);
+			if (err == -EAGAIN) {
+#ifdef CONFIG_SSDFS_DEBUG
+				SSDFS_DBG("log is full: "
+					  "folio %lu, area %#x\n",
+					  index, type);
+#endif /* CONFIG_SSDFS_DEBUG */
+			} else {
+				SSDFS_ERR("fail to get folio %lu for area %#x\n",
+					  index, type);
+			}
 			goto free_compr_buffer;
 		}
 
@@ -12761,7 +12774,11 @@ int ssdfs_peb_store_dst_blk_bmap(struct ssdfs_peb_info *pebi,
 		goto finish_store_dst_blk_bmap;
 	}
 
-	if (desc.items_capacity > pages_per_peb)
+	/*
+	 * Block bitmap describes all logical blocks of segment.
+	 * It is inflated only if it describes more blocks.
+	 */
+	if (desc.items_capacity > seg_blkbmap->pages_per_seg)
 		desc.flags |= SSDFS_INFLATED_BLK_BMAP;
 
 finish_store_dst_blk_bmap:
@@ -13048,7 +13065,11 @@ unlock_block_bmap:
 		goto finish_store_src_blk_bmap;
 	}
 
-	if (desc.items_capacity > pages_per_peb)
+	/*
+	 * Block bitmap describes all logical blocks of segment.
+	 * It is inflated only if it describes more blocks.
+	 */
+	if (desc.items_capacity > seg_blkbmap->pages_per_seg)
 		desc.flags |= SSDFS_INFLATED_BLK_BMAP;
 
 finish_store_src_blk_bmap:
@@ -13275,7 +13296,11 @@ int ssdfs_peb_store_dependent_blk_bmap(struct ssdfs_peb_info *pebi,
 			goto finish_store_dependent_blk_bmap;
 		}
 
-		if (desc.items_capacity > pages_per_peb)
+		/*
+		 * Block bitmap describes all logical blocks of segment.
+		 * It is inflated only if it describes more blocks.
+		 */
+		if (desc.items_capacity > seg_blkbmap->pages_per_seg)
 			desc.flags |= SSDFS_INFLATED_BLK_BMAP;
 
 finish_store_dependent_blk_bmap:

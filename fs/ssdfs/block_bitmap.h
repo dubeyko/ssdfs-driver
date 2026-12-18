@@ -252,6 +252,8 @@ int ssdfs_block_bmap_get_used_pages(struct ssdfs_block_bmap *blk_bmap);
 int ssdfs_block_bmap_get_invalid_pages(struct ssdfs_block_bmap *blk_bmap);
 int ssdfs_block_bmap_get_pages_capacity(struct ssdfs_block_bmap *blk_bmap);
 int ssdfs_block_bmap_get_allocation_pool(struct ssdfs_block_bmap *blk_bmap);
+int ssdfs_block_bmap_set_allocation_pool(struct ssdfs_block_bmap *blk_bmap,
+					 size_t allocation_pool);
 int ssdfs_block_bmap_get_metadata_pages(struct ssdfs_block_bmap *blk_bmap);
 int ssdfs_block_bmap_pre_allocate(struct ssdfs_block_bmap *blk_bmap,
 				  u32 start, u32 *len,

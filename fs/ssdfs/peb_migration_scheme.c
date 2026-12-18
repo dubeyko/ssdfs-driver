@@ -1160,6 +1160,7 @@ int ssdfs_peb_finish_migration(struct ssdfs_peb_container *pebc)
 	struct ssdfs_segment_request *req;
 	int used_pages;
 	int peb_blks_capacity;
+	int bmap_items_capacity;
 	int old_migration_state;
 	bool is_peb_exhausted = false;
 	u32 mem_pages;
@@ -1223,6 +1224,21 @@ check_migration_state:
 		err = -ERANGE;
 		SSDFS_ERR("used_pages %d > peb_blks_capacity %d\n",
 			  used_pages, peb_blks_capacity);
+		goto finish_migration_done;
+	}
+
+	/*
+	 * Block bitmap describes all logical blocks of segment.
+	 * Valid blocks of PEB can be anywhere in this range.
+	 * So, search the whole block bitmap but not only
+	 * the first peb_blks_capacity items.
+	 */
+	bmap_items_capacity =
+		ssdfs_src_blk_bmap_get_pages_capacity(peb_blkbmap);
+	if (bmap_items_capacity < 0) {
+		err = bmap_items_capacity;
+		SSDFS_ERR("fail to get pages capacity: err %d\n",
+			  err);
 		goto finish_migration_done;
 	}
 
@@ -1318,7 +1334,7 @@ try_finish_migration_now:
 #endif /* CONFIG_SSDFS_DEBUG */
 
 		err = ssdfs_peb_blk_bmap_collect_garbage(peb_blkbmap,
-							 0, peb_blks_capacity,
+							 0, bmap_items_capacity,
 							 SSDFS_BLK_VALID,
 							 &range1);
 
@@ -1338,7 +1354,7 @@ try_finish_migration_now:
 		}
 
 		err = ssdfs_peb_blk_bmap_collect_garbage(peb_blkbmap,
-							0, peb_blks_capacity,
+							0, bmap_items_capacity,
 							SSDFS_BLK_PRE_ALLOCATED,
 							&range2);
 
