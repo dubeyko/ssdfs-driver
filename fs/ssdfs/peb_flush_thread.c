@@ -17774,12 +17774,13 @@ int ssdfs_peb_delegate_log_creation_role(struct ssdfs_peb_container *pebc,
 		return err;
 	}
 
-	peb_used_pages = ssdfs_peb_get_used_data_pages(pebc);
+	/* check the candidate PEB but not the current one */
+	peb_used_pages = ssdfs_peb_get_used_data_pages(found_pebc);
 	if (unlikely(peb_used_pages < 0)) {
 		err = peb_used_pages;
 		SSDFS_ERR("fail to calculate PEB's used pages: "
 			  "pebc %p, seg %llu, err %d\n",
-			  pebc, si->seg_id, err);
+			  found_pebc, si->seg_id, err);
 		return err;
 	}
 
@@ -17791,7 +17792,7 @@ int ssdfs_peb_delegate_log_creation_role(struct ssdfs_peb_container *pebc,
 		  peb_free_blocks, peb_used_pages);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	if (!can_peb_receive_new_blocks(si->fsi, pebc, peb_used_pages) ||
+	if (!can_peb_receive_new_blocks(si->fsi, found_pebc, peb_used_pages) ||
 	    peb_free_blocks == 0)
 		return -EAGAIN;
 
@@ -24435,6 +24436,35 @@ int ssdfs_process_fsync_state(struct ssdfs_peb_container *pebc)
 }
 
 /*
+ * is_another_peb_joined_into_create_queue() - check other PEBs of segment
+ * @pebc: pointer on PEB container
+ *
+ * This function checks that any other PEB of the segment
+ * processes the create requests queue.
+ */
+static inline
+bool is_another_peb_joined_into_create_queue(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_segment_info *si = pebc->parent_si;
+	struct ssdfs_peb_container *cur_pebc;
+	int i;
+
+	for (i = 0; i < si->pebs_count; i++) {
+		if (i == pebc->peb_index)
+			continue;
+
+		cur_pebc = SEG2PEBC(si, i);
+		if (!cur_pebc)
+			continue;
+
+		if (is_peb_joined_into_create_requests_queue(cur_pebc))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * ssdfs_process_delegate_create_role_state() - process delegate create role
  * @pebc: pointer on PEB container
  *
@@ -24489,6 +24519,23 @@ int ssdfs_process_delegate_create_role_state(struct ssdfs_peb_container *pebc)
 	err = ssdfs_peb_find_next_log_creation_thread(pebc);
 	if (err == -ENOSPC) {
 		err = 0;
+
+		/*
+		 * PEB hasn't free space. If another PEB of segment
+		 * processes the create requests, then leave the queue.
+		 * Otherwise, the current PEB takes the create requests
+		 * that it cannot process, and the requests fail.
+		 */
+		if (is_another_peb_joined_into_create_queue(pebc)) {
+#ifdef CONFIG_SSDFS_DEBUG
+			SSDFS_DBG("leave create requests queue: "
+				  "seg %llu, peb_index %u\n",
+				  pebc->parent_si->seg_id,
+				  pebc->peb_index);
+#endif /* CONFIG_SSDFS_DEBUG */
+			ssdfs_peb_forget_create_requests_queue(pebc);
+		}
+
 		SSDFS_DBG("unable to delegate log creation role: "
 			   "seg %llu, peb_index %u, err %d\n",
 			   pebc->parent_si->seg_id,
