@@ -20012,6 +20012,167 @@ finish_method:
 	return err;
 }
 
+static inline
+bool is_ssdfs_commit_only_request(struct ssdfs_segment_request *req);
+
+/*
+ * can_exhausted_peb_be_released() - check that exhausted PEB can be released
+ * @pebc: pointer on PEB container
+ * @peb_has_dirty_folios: does PEB have dirty folios?
+ *
+ * The exhausted PEB without any valid block doesn't need
+ * in migration. Nothing should be moved into a new PEB and
+ * the creation of new log has no sense because there is
+ * nothing to write. Such PEB (and segment) needs to be cleaned
+ * by GC logic (erased and unmapped from the LEB).
+ *
+ * RETURN: true if PEB can be released without migration.
+ */
+static
+bool can_exhausted_peb_be_released(struct ssdfs_peb_container *pebc,
+				   bool peb_has_dirty_folios)
+{
+	struct ssdfs_segment_info *si = pebc->parent_si;
+	struct ssdfs_peb_blk_bmap *peb_blkbmap;
+	int used_pages;
+	int invalid_pages;
+
+	if (peb_has_dirty_folios)
+		return false;
+
+	if (is_peb_under_migration(pebc))
+		return false;
+
+	if (is_peb_joined_into_create_requests_queue(pebc) &&
+	    !is_create_requests_queue_empty(pebc))
+		return false;
+
+	if (pebc->peb_index >= si->blk_bmap.pebs_count)
+		return false;
+
+	peb_blkbmap = &si->blk_bmap.peb[pebc->peb_index];
+
+	used_pages = ssdfs_src_blk_bmap_get_used_pages(peb_blkbmap);
+	if (used_pages != 0)
+		return false;
+
+	if (atomic_read(&pebc->peb_state) == SSDFS_MAPTBL_DIRTY_PEB_STATE)
+		return true;
+
+	invalid_pages = ssdfs_src_blk_bmap_get_invalid_pages(peb_blkbmap);
+	if (invalid_pages <= 0)
+		return false;
+
+	return true;
+}
+
+/*
+ * ssdfs_release_exhausted_peb_without_migration() - release exhausted PEB
+ * @pebc: pointer on PEB container
+ *
+ * The exhausted PEB has no valid blocks. This function marks
+ * the PEB as dirty (if it is not dirty yet), forgets the dirty
+ * state of the block bitmap (there is nothing to store), and
+ * finishes the requests in the update queue without the log
+ * creation. The commit-only requests (COMMIT_LOG_NOW, SYNC_FS,
+ * FSYNC) and START_MIGRATION_NOW request have nothing to write,
+ * so, they are finished successfully. Any other request is
+ * unexpected for the PEB without valid blocks.
+ *
+ * The caller has to hold the current PEB locked.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+static
+int ssdfs_release_exhausted_peb_without_migration(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_segment_info *si = pebc->parent_si;
+	struct ssdfs_thread_state *thread_state;
+	struct ssdfs_peb_blk_bmap *peb_blkbmap;
+	struct ssdfs_segment_request *req = NULL;
+	wait_queue_head_t *wait_queue;
+	int res;
+	int err = 0;
+
+	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
+	wait_queue = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+	peb_blkbmap = &si->blk_bmap.peb[pebc->peb_index];
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("release exhausted PEB without migration: "
+		  "seg %llu, peb_index %u, peb_state %#x\n",
+		  si->seg_id, pebc->peb_index,
+		  atomic_read(&pebc->peb_state));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (atomic_read(&pebc->peb_state) != SSDFS_MAPTBL_DIRTY_PEB_STATE) {
+		err = ssdfs_peb_container_change_state(pebc);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to change PEB state: "
+				  "seg %llu, peb_index %u, err %d\n",
+				  si->seg_id, pebc->peb_index, err);
+			return err;
+		}
+	}
+
+	down_read(&peb_blkbmap->lock);
+	if (peb_blkbmap->src != NULL) {
+		res = ssdfs_block_bmap_lock(peb_blkbmap->src);
+		if (unlikely(res)) {
+			SSDFS_ERR("fail to lock block bitmap: err %d\n", res);
+			err = res;
+		} else {
+			ssdfs_block_bmap_clear_dirty_state(peb_blkbmap->src);
+			ssdfs_block_bmap_unlock(peb_blkbmap->src);
+		}
+	}
+	up_read(&peb_blkbmap->lock);
+
+	if (unlikely(err))
+		return err;
+
+	while (!is_ssdfs_requests_queue_empty(&pebc->update_rq)) {
+		res = ssdfs_requests_queue_remove_first(&pebc->update_rq,
+							&req);
+		if (res == -ENODATA) {
+			/* queue is empty */
+			break;
+		} else if (unlikely(res)) {
+			SSDFS_ERR("fail to get update request: err %d\n",
+				  res);
+			return res;
+		}
+
+#ifdef CONFIG_SSDFS_DEBUG
+		thread_state->unfinished_reqs++;
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		if (is_ssdfs_commit_only_request(req) ||
+		    (req->private.class == SSDFS_PEB_UPDATE_REQ &&
+		     req->private.cmd == SSDFS_START_MIGRATION_NOW)) {
+			/* nothing to write */
+			res = 0;
+		} else {
+			res = -ERANGE;
+			SSDFS_WARN("unexpected request for PEB "
+				   "without valid blocks: "
+				   "seg %llu, peb_index %u, "
+				   "class %#x, cmd %#x\n",
+				   si->seg_id, pebc->peb_index,
+				   req->private.class,
+				   req->private.cmd);
+		}
+
+		ssdfs_finish_flush_request(pebc, req, wait_queue, res);
+	}
+
+	return 0;
+}
+
 /*
  * ssdfs_process_need_create_log_state() - create log
  * @pebc: pointer on PEB container
@@ -20212,6 +20373,34 @@ int ssdfs_process_need_create_log_state(struct ssdfs_peb_container *pebc)
 			  peb_id, peb_has_dirty_folios,
 			  have_flush_requests(pebc),
 			  need_create_log, is_peb_exhausted);
+	}
+
+	if (is_peb_exhausted &&
+	    can_exhausted_peb_be_released(pebc, peb_has_dirty_folios)) {
+		/*
+		 * The exhausted PEB has no valid blocks.
+		 * Migration is not necessary because nothing
+		 * can be moved into a new PEB. Also, there is
+		 * nothing to write in the new log. The PEB and
+		 * the segment are dirty and they will be cleaned
+		 * by GC logic.
+		 */
+		err = ssdfs_release_exhausted_peb_without_migration(pebc);
+		ssdfs_unlock_current_peb(pebc);
+
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to release exhausted PEB: "
+				  "seg %llu, peb_index %u, err %d\n",
+				  pebc->parent_si->seg_id,
+				  pebc->peb_index, err);
+			thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
+			thread_state->err = err;
+			goto finish_method;
+		}
+
+		err = -ENOENT;
+		thread_state->state = SSDFS_FLUSH_THREAD_NEED_CREATE_LOG;
+		goto finish_method;
 	}
 
 	if (is_peb_exhausted) {
