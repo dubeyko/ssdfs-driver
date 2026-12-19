@@ -755,6 +755,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 	fsi->inodes_tree = ptr;
 	ptr->fsi = fsi;
 	atomic_set(&ptr->state, SSDFS_INODES_BTREE_UNKNOWN_STATE);
+	ssdfs_free_inodes_queue_init(&ptr->free_inodes_queue);
 
 	err = ssdfs_btree_create(fsi,
 				 SSDFS_INODES_BTREE_INO,
@@ -806,10 +807,8 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 					   raw_inode_size)) {
 		err = -EIO;
 		SSDFS_ERR("root folder inode is corrupted\n");
-		goto fail_create_inodes_tree;
+		goto destroy_inodes_tree;
 	}
-
-	ssdfs_free_inodes_queue_init(&ptr->free_inodes_queue);
 
 	if (is_tree_inline && sb_rdonly(fsi->sb)) {
 		/*
@@ -824,7 +823,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 		if (unlikely(err)) {
 			SSDFS_ERR("fail to convert inline b-tree: "
 				  "err %d\n", err);
-			goto fail_create_inodes_tree;
+			goto destroy_inodes_tree;
 		}
 
 		atomic_set(&ptr->state, SSDFS_INODES_BTREE_CREATED);
@@ -842,7 +841,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 		if (!search) {
 			err = -ENOMEM;
 			SSDFS_ERR("fail to allocate btree search object\n");
-			goto fail_create_inodes_tree;
+			goto destroy_inodes_tree;
 		}
 
 		ssdfs_btree_search_init(search);
@@ -864,7 +863,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 				if (unlikely(err)) {
 					SSDFS_ERR("fail to re-create b-tree: "
 						  "err %d\n", err);
-					goto fail_create_inodes_tree;
+					goto destroy_inodes_tree;
 				}
 			} else {
 				err = 0;
@@ -878,7 +877,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 			SSDFS_ERR("fail to prepare free inodes queue: "
 				  "upper_allocated_ino %llu, err %d\n",
 				  ptr->upper_allocated_ino, err);
-			goto fail_create_inodes_tree;
+			goto destroy_inodes_tree;
 		}
 
 		spin_lock(&ptr->lock);
@@ -897,7 +896,7 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 
 	err = ssdfs_sysfs_create_inodes_tree_group(fsi);
 	if (err)
-		goto fail_create_inodes_tree;
+		goto destroy_inodes_tree;
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
 	SSDFS_ERR("DONE: create inodes btree\n");
@@ -906,6 +905,15 @@ int ssdfs_inodes_btree_create(struct ssdfs_fs_info *fsi)
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
 	return 0;
+
+destroy_inodes_tree:
+	/*
+	 * The generic b-tree has been created already. It needs to destroy
+	 * the b-tree's nodes (the root node, at least) and the ranges of
+	 * free inodes. Otherwise, these objects are leaked.
+	 */
+	ssdfs_btree_destroy(&ptr->generic_tree);
+	ssdfs_free_inodes_queue_remove_all(&ptr->free_inodes_queue);
 
 fail_create_inodes_tree:
 	fsi->inodes_tree = NULL;
