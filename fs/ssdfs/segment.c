@@ -4853,10 +4853,8 @@ int __ssdfs_segment_add_data_block_sync(struct ssdfs_fs_info *fsi,
 	pool->req_command = SSDFS_CREATE_BLOCK;
 	pool->req_type = req_type;
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(pool->req_class)];
 	err = __ssdfs_segment_add_data_block(cur_seg, pool, batch);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -4919,10 +4917,8 @@ int __ssdfs_segment_add_data_block_async(struct ssdfs_fs_info *fsi,
 	pool->req_command = SSDFS_CREATE_BLOCK;
 	pool->req_type = req_type;
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(pool->req_class)];
 	err = __ssdfs_segment_add_data_block(cur_seg, pool, batch);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -5294,10 +5290,8 @@ int __ssdfs_segment_add_block_sync(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_block(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -5361,10 +5355,8 @@ int __ssdfs_segment_add_block_async(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_block(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -5586,10 +5578,8 @@ int ssdfs_segment_migrate_zone_block_sync(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_block(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -5650,10 +5640,8 @@ int ssdfs_segment_migrate_zone_block_async(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_block(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -5865,10 +5853,8 @@ int __ssdfs_segment_add_data_extent_sync(struct ssdfs_fs_info *fsi,
 	pool->req_command = SSDFS_CREATE_EXTENT;
 	pool->req_type = SSDFS_REQ_SYNC;
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(pool->req_class)];
 	err = __ssdfs_segment_add_data_extent(cur_seg, pool, batch);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -5914,10 +5900,8 @@ int __ssdfs_segment_add_data_extent_async(struct ssdfs_fs_info *fsi,
 	pool->req_command = SSDFS_CREATE_EXTENT;
 	pool->req_type = SSDFS_REQ_ASYNC;
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(pool->req_class)];
 	err = __ssdfs_segment_add_data_extent(cur_seg, pool, batch);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -6452,10 +6436,8 @@ int __ssdfs_segment_add_extent_sync(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_extent(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -6505,10 +6487,8 @@ int __ssdfs_segment_add_extent_async(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_extent(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -6724,10 +6704,8 @@ int ssdfs_segment_migrate_zone_extent_sync(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_extent(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -6788,10 +6766,8 @@ int ssdfs_segment_migrate_zone_extent_async(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_extent(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -6851,10 +6827,8 @@ int ssdfs_segment_move_peb_extent_sync(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_extent(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }
@@ -6915,10 +6889,8 @@ int ssdfs_segment_move_peb_extent_async(struct ssdfs_fs_info *fsi,
 					    ssdfs_current_cno(fsi->sb),
 					    req);
 
-	down_read(&fsi->cur_segs->lock);
 	cur_seg = fsi->cur_segs->objects[CUR_SEG_TYPE(req_class)];
 	err = __ssdfs_segment_add_extent(cur_seg, req, seg_id, extent);
-	up_read(&fsi->cur_segs->lock);
 
 	return err;
 }

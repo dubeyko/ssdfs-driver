@@ -767,9 +767,11 @@ int ssdfs_prepare_current_segment_ids(struct ssdfs_fs_info *fsi,
 	memset(array, 0xFF, size);
 
 	if (fsi->cur_segs) {
-		down_read(&fsi->cur_segs->lock);
-		memcpy(array, fsi->cur_segs->seg_ids, size);
-		up_read(&fsi->cur_segs->lock);
+		int i;
+
+		/* seg_ids[] is updated by WRITE_ONCE() */
+		for (i = 0; i < SSDFS_CUR_SEGS_COUNT; i++)
+			array[i] = READ_ONCE(fsi->cur_segs->seg_ids[i]);
 	}
 
 	return 0;

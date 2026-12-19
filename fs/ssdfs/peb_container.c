@@ -4530,8 +4530,6 @@ int ssdfs_peb_container_prepare_zns_destination(struct ssdfs_peb_container *ptr)
 		return -ERANGE;
 	}
 
-	down_read(&fsi->cur_segs->lock);
-
 	cur_seg = fsi->cur_segs->objects[SSDFS_CUR_DATA_UPDATE_SEG];
 
 	ssdfs_current_segment_lock(cur_seg);
@@ -4580,7 +4578,6 @@ int ssdfs_peb_container_prepare_zns_destination(struct ssdfs_peb_container *ptr)
 
 finish_get_current_segment:
 	ssdfs_current_segment_unlock(cur_seg);
-	up_read(&fsi->cur_segs->lock);
 
 	if (unlikely(err))
 		return err;

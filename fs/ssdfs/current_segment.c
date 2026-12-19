@@ -706,6 +706,9 @@ void ssdfs_current_segment_remove(struct ssdfs_current_segment *cur_seg)
  *                 CURRENT SEGMENTS ARRAY FUNCTIONALITY                       *
  ******************************************************************************/
 
+/* lockdep classes of the current segments' locks */
+static struct lock_class_key ssdfs_cur_seg_lock_keys[SSDFS_CUR_SEG_LOCK_COUNT];
+
 /*
  * ssdfs_current_segment_array_create() - create current segments array
  * @fsi: pointer on shared file system object
@@ -732,10 +735,18 @@ int ssdfs_current_segment_array_create(struct ssdfs_fs_info *fsi)
 		return -ENOMEM;
 	}
 
-	init_rwsem(&fsi->cur_segs->lock);
-
 	for (i = 0; i < SSDFS_CUR_SEG_LOCK_COUNT; i++) {
 		mutex_init(&fsi->cur_segs->lock_buffer[i]);
+		/*
+		 * Every current segment's lock needs its own lockdep class.
+		 * Writeback takes the current data segment's lock and,
+		 * after it, ii->lock. A b-tree of the inode takes ii->lock
+		 * and, after it, the current node segment's lock. These
+		 * are different locks but lockdep reports them as circular
+		 * locking dependency if they share the class.
+		 */
+		lockdep_set_class(&fsi->cur_segs->lock_buffer[i],
+				  &ssdfs_cur_seg_lock_keys[i]);
 		fsi->cur_segs->seg_ids[i] = cpu_to_le64(U64_MAX);
 	}
 
@@ -937,14 +948,16 @@ void ssdfs_destroy_all_curent_segments(struct ssdfs_fs_info *fsi)
 	if (!fsi->cur_segs)
 		return;
 
-#ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(rwsem_is_locked(&fsi->cur_segs->lock));
-#endif /* CONFIG_SSDFS_DEBUG */
-
-	down_write(&fsi->cur_segs->lock);
+	/*
+	 * The array doesn't need a lock of its own. The objects[]
+	 * pointers are set at mount and never change. Every current
+	 * segment is changed only under its own mutex (and seg_ids[]
+	 * with WRITE_ONCE()). This function is called by failed mount
+	 * or put_super after all users of the current segments
+	 * have finished.
+	 */
 	for (i = 0; i < SSDFS_CUR_SEGS_COUNT; i++)
 		ssdfs_current_segment_destroy(fsi->cur_segs->objects[i]);
-	up_write(&fsi->cur_segs->lock);
 }
 
 /*
@@ -961,10 +974,6 @@ void ssdfs_current_segment_array_destroy(struct ssdfs_fs_info *fsi)
 
 	if (!fsi->cur_segs)
 		return;
-
-#ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(rwsem_is_locked(&fsi->cur_segs->lock));
-#endif /* CONFIG_SSDFS_DEBUG */
 
 	ssdfs_cur_seg_kfree(fsi->cur_segs);
 	fsi->cur_segs = NULL;

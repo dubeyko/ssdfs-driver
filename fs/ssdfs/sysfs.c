@@ -733,7 +733,6 @@ ssize_t ssdfs_segments_current_segments_show(struct ssdfs_segments_attr *attr,
 		return 0;
 	}
 
-	down_read(&array->lock);
 	for (i = 0; i < SSDFS_CUR_SEGS_COUNT; i++) {
 		struct ssdfs_current_segment *cur_seg;
 		struct ssdfs_segment_info *real_seg;
@@ -811,7 +810,6 @@ ssize_t ssdfs_segments_current_segments_show(struct ssdfs_segments_attr *attr,
 
 		ssdfs_current_segment_unlock(cur_seg);
 	}
-	up_read(&array->lock);
 
 	return count;
 }
