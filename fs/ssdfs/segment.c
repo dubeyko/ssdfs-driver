@@ -965,6 +965,69 @@ finish_seg_id_correction:
 }
 
 /*
+ * ssdfs_segbmap_find_and_set_wait() - find segment and set new state
+ * @fsi: pointer on shared file system object
+ * @start: start segment number for search
+ * @max: upper bound of segment number for search
+ * @state: primary state for search
+ * @mask: mask of additonal states that can be retrieved too
+ * @new_state: new state of segment
+ * @seg: found segment number [out]
+ *
+ * The search range can include several fragments of segment bitmap
+ * under initialization. ssdfs_segbmap_find_and_set() returns -EAGAIN
+ * for the first such fragment only. So, it needs to wait the end of
+ * every fragment's initialization in the range. Every iteration
+ * either initializes one more fragment or finishes the search.
+ *
+ * RETURN:
+ * [success] - found segment state.
+ * [failure] - error code (see ssdfs_segbmap_find_and_set()).
+ */
+static
+int ssdfs_segbmap_find_and_set_wait(struct ssdfs_fs_info *fsi,
+				    u64 start, u64 max,
+				    int state, int mask,
+				    int new_state, u64 *seg)
+{
+	struct completion *init_end = NULL;
+	int max_attempts = fsi->segbmap->fragments_count + 1;
+	int i;
+	int res;
+	int err;
+
+	for (i = 0; i < max_attempts; i++) {
+		res = ssdfs_segbmap_find_and_set(fsi->segbmap,
+						 start, max,
+						 state, mask,
+						 new_state,
+						 seg, &init_end);
+		if (res != -EAGAIN)
+			return res;
+
+		if (!init_end) {
+			SSDFS_ERR("init completion is absent: "
+				  "start %llu, max %llu\n",
+				  start, max);
+			return -ERANGE;
+		}
+
+		err = SSDFS_WAIT_COMPLETION(init_end);
+		if (unlikely(err)) {
+			SSDFS_ERR("segbmap init failed: "
+				  "start %llu, max %llu, err %d\n",
+				  start, max, err);
+			return err;
+		}
+	}
+
+	SSDFS_ERR("segbmap is under initialization: "
+		  "start %llu, max %llu, attempts %d\n",
+		  start, max, max_attempts);
+	return -EAGAIN;
+}
+
+/*
  * ssdfs_find_using_segment() - find a segment in using state
  * @fsi: pointer on shared file system object
  * @seg_type: segment type
@@ -995,7 +1058,6 @@ int ssdfs_find_using_segment(struct ssdfs_fs_info *fsi, int seg_type,
 	u16 pebs_per_fragment;
 	u16 pebs_per_stripe;
 	u16 stripes_per_fragment;
-	struct completion *init_end;
 	int res;
 	int err = 0;
 
@@ -1068,55 +1130,15 @@ int ssdfs_find_using_segment(struct ssdfs_fs_info *fsi, int seg_type,
 	end_seg = min_t(u64, upper_search_bound,
 			start_seg + pebs_per_fragment);
 
-	res = ssdfs_segbmap_find_and_set(fsi->segbmap,
+	res = ssdfs_segbmap_find_and_set_wait(fsi,
 					 start_seg, end_seg,
 					 SEG_TYPE_TO_USING_STATE(seg_type),
 					 SEG_TYPE2MASK(seg_type),
 					 new_state,
-					 seg_id, &init_end);
+					 seg_id);
 	if (res >= 0) {
 		/* Define segment state */
 		*seg_state = res;
-	} else if (res == -EAGAIN) {
-		err = SSDFS_WAIT_COMPLETION(init_end);
-		if (unlikely(err)) {
-			SSDFS_ERR("segbmap init failed: "
-				  "err %d\n", err);
-			goto finish_search;
-		}
-
-		res = ssdfs_segbmap_find_and_set(fsi->segbmap,
-						 start_seg, end_seg,
-						 SEG_TYPE_TO_USING_STATE(seg_type),
-						 SEG_TYPE2MASK(seg_type),
-						 new_state,
-						 seg_id, &init_end);
-		if (res >= 0) {
-			/* Define segment state */
-			*seg_state = res;
-		} else if (res == -ENODATA) {
-			err = -ENOENT;
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find using segment in range: "
-				  "start_seg %llu, end_seg %llu\n",
-				  start_seg, end_seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto finish_search;
-		} else if (res == -EAGAIN) {
-			err = -ENOENT;
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find using segment in range: "
-				  "start_seg %llu, end_seg %llu\n",
-				  start_seg, end_seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto finish_search;
-		} else {
-			err = res;
-			SSDFS_ERR("fail to find segment in range: "
-				  "start_seg %llu, end_seg %llu, err %d\n",
-				  start_seg, end_seg, res);
-			goto finish_search;
-		}
 	} else if (res == -ENODATA) {
 		err = -ENOENT;
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1178,7 +1200,6 @@ int ssdfs_find_using_invalidated_segment(struct ssdfs_fs_info *fsi,
 	u16 pebs_per_fragment;
 	u16 pebs_per_stripe;
 	u16 stripes_per_fragment;
-	struct completion *init_end;
 	int res;
 	int err = 0;
 
@@ -1239,55 +1260,15 @@ int ssdfs_find_using_invalidated_segment(struct ssdfs_fs_info *fsi,
 	end_seg = min_t(u64, upper_search_bound,
 			start_seg + pebs_per_fragment);
 
-	res = ssdfs_segbmap_find_and_set(fsi->segbmap,
+	res = ssdfs_segbmap_find_and_set_wait(fsi,
 				start_seg, end_seg,
 				SSDFS_SEG_DATA_USING_INVALIDATED,
 				SSDFS_SEG_DATA_USING_INVALIDATED_STATE_FLAG,
 				new_state,
-				seg_id, &init_end);
+				seg_id);
 	if (res >= 0) {
 		/* Define segment state */
 		*seg_state = res;
-	} else if (res == -EAGAIN) {
-		err = SSDFS_WAIT_COMPLETION(init_end);
-		if (unlikely(err)) {
-			SSDFS_ERR("segbmap init failed: "
-				  "err %d\n", err);
-			goto finish_search;
-		}
-
-		res = ssdfs_segbmap_find_and_set(fsi->segbmap,
-				start_seg, end_seg,
-				SSDFS_SEG_DATA_USING_INVALIDATED,
-				SSDFS_SEG_DATA_USING_INVALIDATED_STATE_FLAG,
-				new_state,
-				seg_id, &init_end);
-		if (res >= 0) {
-			/* Define segment state */
-			*seg_state = res;
-		} else if (res == -ENODATA) {
-			err = -ENOENT;
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find using segment in range: "
-				  "start_seg %llu, end_seg %llu\n",
-				  start_seg, end_seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto finish_search;
-		} else if (res == -EAGAIN) {
-			err = -ENOENT;
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find using segment in range: "
-				  "start_seg %llu, end_seg %llu\n",
-				  start_seg, end_seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto finish_search;
-		} else {
-			err = res;
-			SSDFS_ERR("fail to find segment in range: "
-				  "start_seg %llu, end_seg %llu, err %d\n",
-				  start_seg, end_seg, res);
-			goto finish_search;
-		}
 	} else if (res == -ENODATA) {
 		err = -ENOENT;
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1344,7 +1325,6 @@ int ssdfs_find_clean_segment(struct ssdfs_fs_info *fsi, int seg_type,
 	u64 end_seg = upper_search_bound;
 	u64 recommended_start = start_search_id;
 	u64 recommended_end = upper_search_bound;
-	struct completion *init_end;
 	int res;
 	int err = 0;
 
@@ -1425,47 +1405,15 @@ int ssdfs_find_clean_segment(struct ssdfs_fs_info *fsi, int seg_type,
 		goto finish_search;
 	}
 
-	res = ssdfs_segbmap_find_and_set(fsi->segbmap,
+	res = ssdfs_segbmap_find_and_set_wait(fsi,
 					 start_seg, end_seg,
 					 SSDFS_SEG_CLEAN,
 					 SSDFS_SEG_CLEAN_STATE_FLAG,
 					 new_state,
-					 seg_id, &init_end);
+					 seg_id);
 	if (res >= 0) {
 		/* Define segment state */
 		*seg_state = res;
-	} else if (res == -EAGAIN) {
-		err = SSDFS_WAIT_COMPLETION(init_end);
-		if (unlikely(err)) {
-			SSDFS_ERR("segbmap init failed: "
-				  "err %d\n", err);
-			goto finish_search;
-		}
-
-		res = ssdfs_segbmap_find_and_set(fsi->segbmap,
-						 start_seg, end_seg,
-						 SSDFS_SEG_CLEAN,
-						 SSDFS_SEG_CLEAN_STATE_FLAG,
-						 new_state,
-						 seg_id, &init_end);
-		if (res >= 0) {
-			/* Define segment state */
-			*seg_state = res;
-		} else if (res == -ENODATA) {
-			err = -ENOENT;
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find segment in range: "
-				  "start_seg %llu, end_seg %llu\n",
-				  start_seg, end_seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto finish_search;
-		} else {
-			err = res;
-			SSDFS_ERR("fail to find segment in range: "
-				  "start_seg %llu, end_seg %llu, err %d\n",
-				  start_seg, end_seg, res);
-			goto finish_search;
-		}
 	} else if (res == -ENODATA) {
 		err = -ENOENT;
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1563,47 +1511,15 @@ int ssdfs_find_dirty_segment(struct ssdfs_fs_info *fsi,
 		BUG();
 	};
 
-	res = ssdfs_segbmap_find_and_set(fsi->segbmap,
+	res = ssdfs_segbmap_find_and_set_wait(fsi,
 					 start_seg, end_seg,
 					 SSDFS_SEG_DIRTY,
 					 SSDFS_SEG_DIRTY_STATE_FLAG,
 					 SSDFS_SEG_RESERVED,
-					 seg_id, &init_end);
+					 seg_id);
 	if (res >= 0) {
 		/* Define segment state */
 		*seg_state = res;
-	} else if (res == -EAGAIN) {
-		err = SSDFS_WAIT_COMPLETION(init_end);
-		if (unlikely(err)) {
-			SSDFS_ERR("segbmap init failed: "
-				  "err %d\n", err);
-			goto finish_search;
-		}
-
-		res = ssdfs_segbmap_find_and_set(fsi->segbmap,
-						 start_seg, end_seg,
-						 SSDFS_SEG_DIRTY,
-						 SSDFS_SEG_DIRTY_STATE_FLAG,
-						 SSDFS_SEG_RESERVED,
-						 seg_id, &init_end);
-		if (res >= 0) {
-			/* Define segment state */
-			*seg_state = res;
-		} else if (res == -ENODATA) {
-			err = -ENOENT;
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find segment in range: "
-				  "start_seg %llu, end_seg %llu\n",
-				  start_seg, end_seg);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto finish_search;
-		} else {
-			err = res;
-			SSDFS_ERR("fail to find segment in range: "
-				  "start_seg %llu, end_seg %llu, err %d\n",
-				  start_seg, end_seg, res);
-			goto finish_search;
-		}
 	} else if (res == -ENODATA) {
 		err = -ENOENT;
 #ifdef CONFIG_SSDFS_DEBUG

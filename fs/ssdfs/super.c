@@ -1724,6 +1724,7 @@ static int __ssdfs_reserve_clean_segment(struct ssdfs_fs_info *fsi,
 	struct completion *end;
 	u8 peb_type = SSDFS_MAPTBL_SBSEG_PEB_TYPE;
 	u64 leb_id;
+	int attempt;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1764,10 +1765,18 @@ static int __ssdfs_reserve_clean_segment(struct ssdfs_fs_info *fsi,
 		  start_seg, end_seg);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	err = ssdfs_segbmap_reserve_clean_segment(segbmap,
-						  start_seg, end_seg,
-						  reserved_seg, &end);
-	if (err == -EAGAIN) {
+	/*
+	 * The search range can include several fragments of
+	 * segment bitmap under initialization. Every -EAGAIN
+	 * means one more fragment under initialization.
+	 */
+	for (attempt = 0; attempt <= segbmap->fragments_count; attempt++) {
+		err = ssdfs_segbmap_reserve_clean_segment(segbmap,
+							  start_seg, end_seg,
+							  reserved_seg, &end);
+		if (err != -EAGAIN)
+			break;
+
 		err = SSDFS_WAIT_COMPLETION(end);
 		if (unlikely(err)) {
 			SSDFS_ERR("segbmap init failed: "
@@ -1775,10 +1784,7 @@ static int __ssdfs_reserve_clean_segment(struct ssdfs_fs_info *fsi,
 			goto finish_search;
 		}
 
-		err = ssdfs_segbmap_reserve_clean_segment(segbmap,
-							  start_seg, end_seg,
-							  reserved_seg,
-							  &end);
+		err = -EAGAIN;
 	}
 
 	if (err == -ENODATA) {
