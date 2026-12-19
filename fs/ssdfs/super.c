@@ -3880,6 +3880,25 @@ u64 ssdfs_calculate_max_user_data_flush_reqs(struct ssdfs_fs_info *fsi)
 	return max_reqs;
 }
 
+/*
+ * ssdfs_discard_dirty_metadata_of_failed_mount() - allow to discard metadata
+ * @fsi: pointer on shared file system object
+ *
+ * The failed mount can leave dirty metadata in memory (for example,
+ * the mapping table's fragments are modified during the first mount
+ * of the volume). Such metadata is never flushed because the volume
+ * is destroyed. The on-disk state is consistent because the superblock
+ * has not been committed by the failed mount (the mount fails before
+ * the initial commit of superblock). Otherwise, the folios of dirty
+ * metadata are leaked during destruction.
+ */
+static inline
+void ssdfs_discard_dirty_metadata_of_failed_mount(struct ssdfs_fs_info *fsi)
+{
+	set_bit(SSDFS_FLAGS_DISCARD_DIRTY_METADATA_BIT, &fsi->global_fs_flags);
+	fsi->sb->s_flags |= SB_RDONLY;
+}
+
 static int ssdfs_fill_super(struct super_block *sb, struct fs_context *fc)
 {
 	struct ssdfs_fs_info *fs_info;
@@ -4429,33 +4448,42 @@ finish_initial_sb_commit:
 	return 0;
 
 stop_global_fsck_thread:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_stop_global_fsck_thread(fs_info);
 
 put_root_inode:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	iput(root_i);
 
 destroy_inodes_btree:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_inodes_btree_destroy(fs_info);
 
 destroy_shdictree:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_shared_dict_stop_thread(fs_info->shdictree);
 	ssdfs_shared_dict_btree_destroy(fs_info);
 
 destroy_current_segment_array:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_destroy_all_curent_segments(fs_info);
 
 destroy_invext_btree:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_invextree_destroy(fs_info);
 
 destroy_shextree:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	for (i = SSDFS_INVALIDATION_QUEUE_NUMBER - 1; i >= 0; i--)
 		ssdfs_shextree_stop_thread(fs_info->shextree, i);
 	ssdfs_shextree_destroy(fs_info);
 
 destroy_segbmap:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_segbmap_destroy(fs_info);
 
 destroy_maptbl:
+	ssdfs_discard_dirty_metadata_of_failed_mount(fs_info);
 	ssdfs_maptbl_stop_thread(fs_info->maptbl);
 	ssdfs_maptbl_destroy(fs_info);
 
