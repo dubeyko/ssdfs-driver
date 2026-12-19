@@ -17,6 +17,7 @@
 
 #include <linux/slab.h>
 #include <linux/swap.h>
+#include <linux/kthread.h>
 
 #define SSDFS_CRIT(fmt, ...) \
 	pr_crit_ratelimited("pid %d:%s:%d %s(): " fmt, \
@@ -3141,6 +3142,47 @@ void ssdfs_check_jiffies_left_till_timeout(unsigned long value)
 	} \
 	err; \
 })
+
+/*
+ * ssdfs_wait_mount_end() - wait the end of mount operation
+ * @fsi: pointer on shared file system object
+ *
+ * The mount operation can take a long time on a slow storage
+ * device (for example, HDD or USB device) and a big volume.
+ * The duration of mount doesn't mean the mount failure. The mount
+ * logic completes @fsi->mount_end in the case of success and
+ * failure. So, the thread keeps waiting the end of mount until
+ * the mount_end completion or the request to stop the thread.
+ * The thread sleeps in interruptible state to avoid the hung
+ * task reports during waiting.
+ *
+ * RETURN:
+ * [success] - mount operation has been finished or
+ *             thread has been requested to stop.
+ * [failure] - error code:
+ *
+ * %-ERESTARTSYS - waiting has been interrupted by a signal.
+ */
+static inline
+int ssdfs_wait_mount_end(struct ssdfs_fs_info *fsi)
+{
+	long res;
+
+	do {
+		res = wait_for_completion_interruptible_timeout(&fsi->mount_end,
+							SSDFS_DEFAULT_TIMEOUT);
+		if (res > 0)
+			return 0;
+		else if (res < 0)
+			return (int)res;
+
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("mount is still in progress: keep waiting\n");
+#endif /* CONFIG_SSDFS_DEBUG */
+	} while (!kthread_should_stop());
+
+	return 0;
+}
 
 #define SSDFS_FSI(ptr) \
 	((struct ssdfs_fs_info *)(ptr))

@@ -2380,7 +2380,7 @@ repeat:
 
 	switch (atomic_read(&fsi->global_fs_state)) {
 	case SSDFS_UNKNOWN_GLOBAL_FS_STATE:
-		err = SSDFS_WAIT_COMPLETION(&fsi->mount_end);
+		err = ssdfs_wait_mount_end(fsi);
 		if (unlikely(err)) {
 			SSDFS_ERR("mount failed\n");
 			goto sleep_failed_gc_thread;
@@ -3005,7 +3005,7 @@ repeat:
 
 	switch (atomic_read(&fsi->global_fs_state)) {
 	case SSDFS_UNKNOWN_GLOBAL_FS_STATE:
-		err = SSDFS_WAIT_COMPLETION(&fsi->mount_end);
+		err = ssdfs_wait_mount_end(fsi);
 		if (unlikely(err)) {
 			SSDFS_ERR("mount failed\n");
 			goto sleep_failed_gc_thread;
@@ -3436,7 +3436,7 @@ finish_thread:
 
 	switch (atomic_read(&fsi->global_fs_state)) {
 	case SSDFS_UNKNOWN_GLOBAL_FS_STATE:
-		err = SSDFS_WAIT_COMPLETION(&fsi->mount_end);
+		err = ssdfs_wait_mount_end(fsi);
 		if (unlikely(err)) {
 			SSDFS_ERR("mount failed\n");
 			goto sleep_failed_gc_thread;
@@ -3558,7 +3558,7 @@ finish_thread:
 
 	switch (atomic_read(&fsi->global_fs_state)) {
 	case SSDFS_UNKNOWN_GLOBAL_FS_STATE:
-		err = SSDFS_WAIT_COMPLETION(&fsi->mount_end);
+		err = ssdfs_wait_mount_end(fsi);
 		if (unlikely(err)) {
 			SSDFS_ERR("mount failed\n");
 			goto sleep_failed_gc_thread;
