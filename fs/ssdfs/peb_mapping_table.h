@@ -322,6 +322,16 @@ struct ssdfs_erase_result_array {
 };
 
 #define SSDFS_ERASE_RESULTS_PER_FRAGMENT	(10)
+/*
+ * The array of erase operation results is reused for every fragment
+ * and the number of erase operations in one pass is limited by array's
+ * capacity. Dirty PEBs that don't fit into the array are collected
+ * by the next pass. So, the array's capacity is limited by one memory
+ * page because the multi-page allocation can fail for a volume with
+ * many mapping table's fragments.
+ */
+#define SSDFS_ERASE_RESULTS_MAX \
+	(PAGE_SIZE / sizeof(struct ssdfs_erase_result))
 
 /*
  * Inline functions

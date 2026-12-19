@@ -2875,6 +2875,9 @@ int ssdfs_maptbl_erase_dirty_pebs_now(struct ssdfs_peb_mapping_table *tbl)
 				SSDFS_ERASE_RESULTS_PER_FRAGMENT;
 	up_read(&tbl->tbl_lock);
 
+	array.capacity = min_t(u32, array.capacity,
+				(u32)SSDFS_ERASE_RESULTS_MAX);
+
 	array.size = 0;
 	array.ptr = ssdfs_map_thread_kcalloc(array.capacity,
 				  sizeof(struct ssdfs_erase_result),
@@ -2959,6 +2962,9 @@ int ssdfs_maptbl_thread_func(void *data)
 	array.capacity = (u32)tbl->fragments_count *
 				SSDFS_ERASE_RESULTS_PER_FRAGMENT;
 	up_read(&tbl->tbl_lock);
+
+	array.capacity = min_t(u32, array.capacity,
+				(u32)SSDFS_ERASE_RESULTS_MAX);
 
 	array.size = 0;
 	array.ptr = ssdfs_map_thread_kcalloc(array.capacity,
