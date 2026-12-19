@@ -6402,20 +6402,37 @@ int ssdfs_peb_container_change_state(struct ssdfs_peb_container *pebc)
 					SSDFS_MAPTBL_USING_PEB_STATE;
 			} else if (invalid_pages == 0) {
 				if (used_pages == 0) {
-					SSDFS_ERR("invalid state: "
-						  "peb_id %llu, "
-						  "free_pages %d, "
-						  "used_pages %d, "
-						  "invalid_pages %d\n",
-						  pebi->peb_id,
-						  free_pages,
-						  used_pages,
-						  invalid_pages);
-					return -ERANGE;
-				}
+					if (metadata_pages == 0) {
+						SSDFS_ERR("invalid state: "
+							  "peb_id %llu, "
+							  "free_pages %d, "
+							  "used_pages %d, "
+							  "invalid_pages %d, "
+							  "metadata_pages %d\n",
+							  pebi->peb_id,
+							  free_pages,
+							  used_pages,
+							  invalid_pages,
+							  metadata_pages);
+						return -ERANGE;
+					}
 
-				new_peb_state =
-					SSDFS_MAPTBL_USED_PEB_STATE;
+					/*
+					 * The exhausted PEB can contain only
+					 * the metadata of the logs. For example,
+					 * all data blocks have been invalidated
+					 * in the previous PEB and every log of
+					 * this PEB has been committed without
+					 * any data blocks (delete-only workload).
+					 * Such PEB contains nothing valid
+					 * and it can be erased.
+					 */
+					new_peb_state =
+						SSDFS_MAPTBL_DIRTY_PEB_STATE;
+				} else {
+					new_peb_state =
+						SSDFS_MAPTBL_USED_PEB_STATE;
+				}
 			} else if (used_pages == 0) {
 				if (invalid_pages == 0) {
 					SSDFS_ERR("invalid state: "
@@ -6560,20 +6577,37 @@ int ssdfs_peb_container_change_state(struct ssdfs_peb_container *pebc)
 					SSDFS_MAPTBL_USING_PEB_STATE;
 			} else if (invalid_pages == 0) {
 				if (used_pages == 0) {
-					SSDFS_ERR("invalid state: "
-						  "peb_id %llu, "
-						  "free_pages %d, "
-						  "used_pages %d, "
-						  "invalid_pages %d\n",
-						  pebi->peb_id,
-						  free_pages,
-						  used_pages,
-						  invalid_pages);
-					return -ERANGE;
-				}
+					if (metadata_pages == 0) {
+						SSDFS_ERR("invalid state: "
+							  "peb_id %llu, "
+							  "free_pages %d, "
+							  "used_pages %d, "
+							  "invalid_pages %d, "
+							  "metadata_pages %d\n",
+							  pebi->peb_id,
+							  free_pages,
+							  used_pages,
+							  invalid_pages,
+							  metadata_pages);
+						return -ERANGE;
+					}
 
-				new_peb_state =
-					SSDFS_MAPTBL_USED_PEB_STATE;
+					/*
+					 * The exhausted PEB can contain only
+					 * the metadata of the logs. For example,
+					 * all data blocks have been invalidated
+					 * in the previous PEB and every log of
+					 * this PEB has been committed without
+					 * any data blocks (delete-only workload).
+					 * Such PEB contains nothing valid
+					 * and it can be erased.
+					 */
+					new_peb_state =
+						SSDFS_MAPTBL_DIRTY_PEB_STATE;
+				} else {
+					new_peb_state =
+						SSDFS_MAPTBL_USED_PEB_STATE;
+				}
 			} else if (used_pages == 0) {
 				if (invalid_pages == 0) {
 					SSDFS_ERR("invalid state: "
@@ -6715,23 +6749,41 @@ int ssdfs_peb_container_change_state(struct ssdfs_peb_container *pebc)
 					SSDFS_MAPTBL_MIGRATION_SRC_USING_STATE;
 			} else if (invalid_pages == 0) {
 				if (used_pages == 0) {
-					SSDFS_ERR("invalid state: "
-						  "peb_id %llu, "
-						  "free_pages %d, "
-						  "used_pages %d, "
-						  "invalid_pages %d\n",
-						  pebi->peb_id,
-						  free_pages,
-						  used_pages,
-						  invalid_pages);
-					SSDFS_WARN("SRC PEB %llu, DST PEB %llu\n",
-						   pebc->src_peb->peb_id,
-						   pebc->dst_peb->peb_id);
-					return -ERANGE;
-				}
+					if (metadata_pages == 0) {
+						SSDFS_ERR("invalid state: "
+							  "peb_id %llu, "
+							  "free_pages %d, "
+							  "used_pages %d, "
+							  "invalid_pages %d, "
+							  "metadata_pages %d\n",
+							  pebi->peb_id,
+							  free_pages,
+							  used_pages,
+							  invalid_pages,
+							  metadata_pages);
+						SSDFS_WARN("SRC PEB %llu, "
+							   "DST PEB %llu\n",
+							   pebc->src_peb->peb_id,
+							   pebc->dst_peb->peb_id);
+						return -ERANGE;
+					}
 
-				new_peb_state =
-					SSDFS_MAPTBL_MIGRATION_SRC_USED_STATE;
+					/*
+					 * The exhausted PEB can contain only
+					 * the metadata of the logs. For example,
+					 * all data blocks have been invalidated
+					 * in the previous PEB and every log of
+					 * this PEB has been committed without
+					 * any data blocks (delete-only workload).
+					 * Such PEB contains nothing valid
+					 * and it can be erased.
+					 */
+					new_peb_state =
+					    SSDFS_MAPTBL_MIGRATION_SRC_DIRTY_STATE;
+				} else {
+					new_peb_state =
+					    SSDFS_MAPTBL_MIGRATION_SRC_USED_STATE;
+				}
 			} else if (used_pages == 0) {
 				if (invalid_pages == 0) {
 					SSDFS_ERR("invalid state: "
