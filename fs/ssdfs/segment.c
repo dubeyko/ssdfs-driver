@@ -6156,6 +6156,44 @@ add_new_current_segment:
 				goto finish_add_extent;
 			} else
 				goto add_new_current_segment;
+		} else if (err == -EAGAIN &&
+			   (req->private.flags & SSDFS_REQ_WHOLE_EXTENT)) {
+#ifdef CONFIG_SSDFS_DEBUG
+			SSDFS_DBG("segment %llu cannot store whole extent: "
+				  "blks_count %u, reserved_blks %u\n",
+				  cur_seg->real_seg->seg_id,
+				  blks_count, reserved_blks);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+			/*
+			 * The extent cannot be split between segments.
+			 * Release the partial reservation and try
+			 * to store the whole extent into the next
+			 * current segment.
+			 */
+			err = ssdfs_segment_blk_bmap_release_extent(blk_bmap,
+								reserved_blks);
+			if (unlikely(err)) {
+				SSDFS_ERR("fail to release extent: "
+					  "seg %llu, err %d\n",
+					  si->seg_id, err);
+				goto finish_add_extent;
+			}
+
+			err = ssdfs_remove_current_segment(cur_seg);
+			if (err == -ENOSPC) {
+#ifdef CONFIG_SSDFS_DEBUG
+				SSDFS_DBG("unable to add current segment: "
+					  "err %d\n", err);
+#endif /* CONFIG_SSDFS_DEBUG */
+				goto finish_add_extent;
+			} else if (unlikely(err)) {
+				SSDFS_ERR("fail to remove current segment: "
+					  "seg %llu, err %d\n",
+					  si->seg_id, err);
+				goto finish_add_extent;
+			} else
+				goto add_new_current_segment;
 		} else if (err == -EAGAIN) {
 			res = err;
 

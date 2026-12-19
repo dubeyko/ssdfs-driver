@@ -1636,6 +1636,16 @@ u64 generate_value_hash(const void *value, size_t size)
  * @value: pointer on xattr's blob
  * @size: size of the blob in bytes
  * @desc: blob's extent descriptor [out]
+ *
+ * The blob's descriptor keeps one extent. So, the whole blob
+ * has to be stored into one segment.
+ *
+ * RETURN:
+ * [success] - blob has been stored.
+ * [failure] - error code:
+ *
+ * %-ENOSPC     - no free space for the blob.
+ * %-ERANGE     - internal error.
  */
 static
 int ssdfs_save_external_blob(struct ssdfs_fs_info *fsi,
@@ -1686,6 +1696,8 @@ int ssdfs_save_external_blob(struct ssdfs_fs_info *fsi,
 
 	ssdfs_request_init(req, fsi->pagesize);
 	ssdfs_get_request(req);
+	/* blob's descriptor cannot describe several extents */
+	req->private.flags |= SSDFS_REQ_WHOLE_EXTENT;
 
 	ssdfs_request_prepare_logical_extent(ii->vfs_inode.i_ino,
 					     0, size, 0, 0, req);
@@ -1795,12 +1807,39 @@ finish_copy:
 	desc->extent.logical_blk = cpu_to_le32(extent.start_lblk);
 	desc->extent.len = cpu_to_le32(extent.len);
 
-	ssdfs_put_request(req);
-	ssdfs_request_free(req, NULL);
+	if (unlikely(extent.len < blks_count)) {
+		/*
+		 * SSDFS_REQ_WHOLE_EXTENT prevents a partial reservation
+		 * of the segment's blocks, but the offset translation
+		 * table can still allocate a shorter extent.
+		 * The partial blob is useless.
+		 */
+		SSDFS_ERR("blob stored partially: "
+			  "seg %llu, extent (start_lblk %u, len %u), "
+			  "blks_count %d\n",
+			  seg_id, extent.start_lblk, extent.len,
+			  blks_count);
 
-	return 0;
+		err = ssdfs_invalidate_extent(fsi, &desc->extent);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to invalidate partial blob: "
+				  "seg %llu, err %d\n",
+				  seg_id, err);
+		}
+
+		err = -ERANGE;
+		memset(desc, 0xFF, sizeof(struct ssdfs_blob_extent));
+	}
 
 finish_save_external_blob:
+	/*
+	 * The flush thread doesn't release the folios of
+	 * synchronous request. The folios should be released
+	 * after the request's completion in both success and
+	 * failure cases. Otherwise, the folios stay locked and
+	 * under writeback and the request is freed with
+	 * the non-zero writeback_folios counter.
+	 */
 	for (i = 0; i < req->result.content.count; i++) {
 		struct ssdfs_request_content_block *block;
 		struct ssdfs_content_block *blk_state;
@@ -1820,15 +1859,20 @@ finish_save_external_blob:
 
 			ssdfs_folio_end_writeback(fsi, U64_MAX, 0, folio);
 			ssdfs_request_writeback_folios_dec(req);
-			ssdfs_folio_unlock(folio);
 		}
-
-		ssdfs_xattr_folio_batch_release(&blk_state->batch);
 	}
 
+	/*
+	 * The folios have been allocated by the request queue's
+	 * allocator. Unlock and free them by the same allocator.
+	 */
+	ssdfs_request_unlock_and_remove_update(req);
 	ssdfs_reinit_request_content(req);
 	ssdfs_put_request(req);
 	ssdfs_request_free(req, NULL);
+
+	if (!err)
+		return 0;
 
 free_reserved_page:
 	spin_lock(&fsi->volume_state_lock);

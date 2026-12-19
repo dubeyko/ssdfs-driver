@@ -128,7 +128,8 @@ enum {
 #define SSDFS_REQ_PREPARE_DIFF				(1 << 2)
 #define SSDFS_REQ_PAGECACHE_FOLIOS			(1 << 3)
 #define SSDFS_REQ_USER_DATA_FLUSH_ACCOUNTED		(1 << 4)
-#define SSDFS_REQ_FLAGS_MASK				0x1F
+#define SSDFS_REQ_WHOLE_EXTENT				(1 << 5)
+#define SSDFS_REQ_FLAGS_MASK				0x3F
 
 /*
  * Result states
