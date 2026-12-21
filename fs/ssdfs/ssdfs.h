@@ -201,7 +201,7 @@ bool ssdfs_empty_dir(struct inode *dir);
 int ssdfs_inode_by_name(struct inode *dir,
 			const struct qstr *child,
 			u64 *ino);
-int ssdfs_create(struct mnt_idmap *idmap,
+int ssdfs_create(const struct mnt_idmap *idmap,
 		 struct inode *dir, struct dentry *dentry,
 		 umode_t mode);
 
@@ -228,13 +228,13 @@ int ssdfs_stop_global_fsck_thread(struct ssdfs_fs_info *fsi);
 bool is_raw_inode_checksum_correct(struct ssdfs_fs_info *fsi,
 				   void *buf, size_t size);
 struct inode *ssdfs_iget(struct super_block *sb, u64 ino);
-struct inode *ssdfs_new_inode(struct mnt_idmap *idmap,
+struct inode *ssdfs_new_inode(const struct mnt_idmap *idmap,
 			      struct inode *dir, umode_t mode,
 			      const struct qstr *qstr);
-int ssdfs_getattr(struct mnt_idmap *idmap,
+int ssdfs_getattr(const struct mnt_idmap *idmap,
 		  const struct path *path, struct kstat *stat,
 		  u32 request_mask, unsigned int query_flags);
-int ssdfs_setattr(struct mnt_idmap *idmap,
+int ssdfs_setattr(const struct mnt_idmap *idmap,
 		  struct dentry *dentry, struct iattr *attr);
 void ssdfs_evict_inode(struct inode *inode);
 int ssdfs_write_inode(struct inode *inode, struct writeback_control *wbc);

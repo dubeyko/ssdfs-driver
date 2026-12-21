@@ -453,7 +453,7 @@ static int ssdfs_add_nondir(struct inode *dir, struct dentry *dentry,
  * The ssdfs_create() is called by the open(2) and
  * creat(2) system calls.
  */
-int ssdfs_create(struct mnt_idmap *idmap,
+int ssdfs_create(const struct mnt_idmap *idmap,
 		 struct inode *dir, struct dentry *dentry,
 		 umode_t mode)
 {
@@ -494,7 +494,7 @@ failed_create:
  * to create a device (char, block) inode or a named pipe
  * (FIFO) or socket.
  */
-static int ssdfs_mknod(struct mnt_idmap *idmap,
+static int ssdfs_mknod(const struct mnt_idmap *idmap,
 			struct inode *dir, struct dentry *dentry,
 			umode_t mode, dev_t rdev)
 {
@@ -538,7 +538,7 @@ static int ssdfs_mknod(struct mnt_idmap *idmap,
  * Create symlink.
  * The ssdfs_symlink() is called by the symlink(2) system call.
  */
-static int ssdfs_symlink(struct mnt_idmap *idmap,
+static int ssdfs_symlink(const struct mnt_idmap *idmap,
 			 struct inode *dir, struct dentry *dentry,
 			 const char *target)
 {
@@ -815,7 +815,7 @@ finish_make_empty_dir:
 	return err;
 }
 
-static int __ssdfs_mkdir(struct mnt_idmap *idmap,
+static int __ssdfs_mkdir(const struct mnt_idmap *idmap,
 			 struct inode *dir, struct dentry *dentry, umode_t mode)
 {
 	struct inode *inode;
@@ -893,7 +893,8 @@ out_dir:
  * Create subdirectory.
  * The ssdfs_mkdir() is called by the mkdir(2) system call.
  */
-static struct dentry *ssdfs_mkdir(struct mnt_idmap *idmap, struct inode *dir,
+static struct dentry *ssdfs_mkdir(const struct mnt_idmap *idmap,
+				  struct inode *dir,
 				  struct dentry *dentry, umode_t mode)
 {
 	return ERR_PTR(__ssdfs_mkdir(idmap, dir, dentry, mode));
@@ -1136,7 +1137,7 @@ static void unlock_4_inodes(struct inode *inode1, struct inode *inode2,
 /*
  * Regular rename.
  */
-static int ssdfs_rename_target(struct mnt_idmap *idmap,
+static int ssdfs_rename_target(const struct mnt_idmap *idmap,
 				struct inode *old_dir,
 				struct dentry *old_dentry,
 				struct inode *new_dir,
@@ -1738,7 +1739,7 @@ out:
  * to rename the object to have the parent and name given by
  * the second inode and dentry.
  */
-static int ssdfs_rename(struct mnt_idmap *idmap,
+static int ssdfs_rename(const struct mnt_idmap *idmap,
 			struct inode *old_dir, struct dentry *old_dentry,
 			struct inode *new_dir, struct dentry *new_dentry,
 			unsigned int flags)
@@ -2539,7 +2540,7 @@ out:
  * The ssdfs_tmpfile() is called by the open(2) system call with O_TMPFILE
  * to create a temporary file not linked into any directory.
  */
-static int ssdfs_tmpfile(struct mnt_idmap *idmap,
+static int ssdfs_tmpfile(const struct mnt_idmap *idmap,
 			 struct inode *dir, struct file *file,
 			 umode_t mode)
 {

@@ -190,7 +190,7 @@ int __ssdfs_set_acl(struct inode *inode, struct posix_acl *acl, int type)
 	return err;
 }
 
-int ssdfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+int ssdfs_set_acl(const struct mnt_idmap *idmap, struct dentry *dentry,
 		  struct posix_acl *acl, int type)
 {
 	int update_mode = 0;

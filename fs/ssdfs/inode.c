@@ -549,7 +549,7 @@ static void ssdfs_init_raw_inode(struct ssdfs_inode_info *ii)
 	ri->name_len = cpu_to_le16(ii->name_len);
 }
 
-static void ssdfs_init_inode(struct mnt_idmap *idmap,
+static void ssdfs_init_inode(const struct mnt_idmap *idmap,
 			     struct inode *dir,
 			     struct inode *inode,
 			     umode_t mode,
@@ -592,7 +592,7 @@ static void ssdfs_init_inode(struct mnt_idmap *idmap,
 		mapping_set_large_folios(inode->i_mapping);
 }
 
-struct inode *ssdfs_new_inode(struct mnt_idmap *idmap,
+struct inode *ssdfs_new_inode(const struct mnt_idmap *idmap,
 			      struct inode *dir, umode_t mode,
 			      const struct qstr *qstr)
 {
@@ -736,7 +736,7 @@ failed_new_inode:
 	return ERR_PTR(err);
 }
 
-int ssdfs_getattr(struct mnt_idmap *idmap,
+int ssdfs_getattr(const struct mnt_idmap *idmap,
 		  const struct path *path, struct kstat *stat,
 		  u32 request_mask, unsigned int query_flags)
 {
@@ -893,7 +893,7 @@ static int ssdfs_setsize(struct inode *inode, struct iattr *attr)
 	return 0;
 }
 
-int ssdfs_setattr(struct mnt_idmap *idmap,
+int ssdfs_setattr(const struct mnt_idmap *idmap,
 		  struct dentry *dentry, struct iattr *attr)
 {
 	struct inode *inode = dentry->d_inode;
