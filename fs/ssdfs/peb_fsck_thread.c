@@ -101,11 +101,8 @@ void ssdfs_fsck_check_memory_leaks(void)
 #endif /* CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING */
 }
 
-#define FSCK_THREAD_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || \
-	 !is_fsck_requests_queue_empty(pebc))
-#define FSCK_FAILED_THREAD_WAKE_CONDITION() \
-	(kthread_should_stop())
+#define FSCK_THREAD_SHOULD_STOP(pebc) \
+	(ssdfs_peb_thread_should_stop(pebc, SSDFS_PEB_FSCK_THREAD))
 #define FSCK_THREAD_LONG_WAIT_TIMEOUT	(msecs_to_jiffies(3000))
 
 /*
@@ -124,27 +121,43 @@ int is_time_do_fsck_check(struct ssdfs_fs_info *fsi,
 }
 
 /*
- * ssdfs_peb_fsck_thread_func() - main fuction of FSCK thread
- * @data: pointer on data object
+ * ssdfs_peb_fsck_thread_sleep_timeout() - sleep till timeout expiration
+ * @pebc: pointer on PEB container
+ * @sleep_state: sleep state
+ * @timeout: timeout in jiffies
  *
- * This function is main fuction of FSCK thread.
- *
- * RETURN:
- * [success]
- * [failure] - error code:
- *
- * %-EINVAL     - invalid input.
+ * The thread sleeps till the timeout expiration. Only stop request
+ * is able to interrupt the sleeping. The wake up of the FSCK wait
+ * queue makes the thread to continue the sleeping.
  */
-int ssdfs_peb_fsck_thread_func(void *data)
+static
+void ssdfs_peb_fsck_thread_sleep_timeout(struct ssdfs_peb_container *pebc,
+					 int sleep_state,
+					 unsigned long timeout)
+{
+	int type = SSDFS_PEB_FSCK_THREAD;
+
+	pebc->fsck_wakeup_time = jiffies + timeout;
+	ssdfs_peb_thread_prepare_sleep(pebc, type, sleep_state, NULL);
+	ssdfs_peb_thread_schedule_timeout(pebc, type, timeout);
+}
+
+/*
+ * ssdfs_peb_fsck_thread_func() - main fuction of FSCK thread
+ * @pebc: pointer on PEB container
+ *
+ * This function executes one step of FSCK thread's logic.
+ * The step ends when the thread needs to sleep. The thread
+ * is woken up by the segment's FSCK wait queue. If FSCK
+ * activity needs to wait the low I/O load, then the thread
+ * is woken up by timeout.
+ */
+void ssdfs_peb_fsck_thread_func(struct ssdfs_peb_container *pebc)
 {
 	struct ssdfs_fs_info *fsi;
-	struct ssdfs_peb_container *pebc = data;
-	wait_queue_head_t *wait_queue;
-	struct ssdfs_io_load_stats io_stats;
-	size_t io_stats_size = sizeof(struct ssdfs_io_load_stats);
+	struct ssdfs_peb_thread *thread;
+	int type = SSDFS_PEB_FSCK_THREAD;
 	int fsck_strategy;
-	u64 timeout = FSCK_THREAD_LONG_WAIT_TIMEOUT;
-	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	if (!pebc) {
@@ -157,16 +170,52 @@ int ssdfs_peb_fsck_thread_func(void *data)
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	fsi = pebc->parent_si->fsi;
-	wait_queue = &pebc->parent_si->wait_queue[SSDFS_PEB_FSCK_THREAD];
+	thread = &pebc->thread[type];
 
-repeat:
-	if (kthread_should_stop()) {
+	if (FSCK_THREAD_SHOULD_STOP(pebc)) {
 		if (!is_ssdfs_requests_queue_empty(&pebc->fsck_rq))
 			ssdfs_requests_queue_remove_all(fsi, &pebc->fsck_rq, 0);
 
-		complete_all(&pebc->thread[SSDFS_PEB_FSCK_THREAD].full_stop);
-		return err;
+		ssdfs_peb_thread_finish(pebc, type, thread->err);
+		return;
 	}
+
+	switch (thread->sleep_state) {
+	case SSDFS_PEB_THREAD_INIT:
+		thread->timeout = FSCK_THREAD_LONG_WAIT_TIMEOUT;
+		break;
+
+	case SSDFS_PEB_THREAD_SLEEP_IO_LOAD:
+	case SSDFS_PEB_THREAD_SLEEP_IDLE:
+		if (time_before(jiffies, pebc->fsck_wakeup_time)) {
+			/* only stop request can interrupt the sleeping */
+			ssdfs_peb_thread_schedule_timeout(pebc, type,
+					pebc->fsck_wakeup_time - jiffies);
+			return;
+		}
+
+		if (thread->sleep_state == SSDFS_PEB_THREAD_SLEEP_IDLE) {
+			/* continue I/O load estimation */
+			ssdfs_peb_thread_awake(pebc, type);
+			goto estimate_io_load;
+		}
+
+		/*
+		 * The I/O load was high. Repeat the whole check
+		 * because the state could be changed during sleeping.
+		 */
+		break;
+
+	case SSDFS_PEB_THREAD_FAILED:
+		/* only stop request can wake up the failed thread */
+		return;
+
+	default:
+		/* continue logic */
+		break;
+	}
+
+	ssdfs_peb_thread_awake(pebc, type);
 
 	if (fsi->sb->s_flags & SB_RDONLY)
 		goto sleep_fsck_thread;
@@ -177,66 +226,42 @@ repeat:
 	if (atomic_read(&fsi->fsck_priority) > 0)
 		goto do_fsck_check_now;
 
-	memset(&io_stats, 0, io_stats_size);
-	fsck_strategy = SSDFS_UNDEFINED_FSCK_STATE;
+	memset(&pebc->fsck_io_stats, 0, sizeof(struct ssdfs_io_load_stats));
 
-	do {
-		fsck_strategy = is_time_do_fsck_check(fsi, &io_stats);
+estimate_io_load:
+	fsck_strategy = is_time_do_fsck_check(fsi, &pebc->fsck_io_stats);
 
-		switch (fsck_strategy) {
-		case SSDFS_DO_FSCK_CHECK_NOW:
-			goto do_fsck_check_now;
+	switch (fsck_strategy) {
+	case SSDFS_DO_FSCK_CHECK_NOW:
+		goto do_fsck_check_now;
 
-		case SSDFS_STOP_FSCK_ACTIVITY_NOW:
-			wait_event_interruptible_timeout(*wait_queue,
-						kthread_should_stop(),
-						timeout);
-
-			if (kthread_should_stop())
-				goto repeat;
-
-			timeout = min_t(u64, timeout * 2,
+	case SSDFS_STOP_FSCK_ACTIVITY_NOW:
+		ssdfs_peb_fsck_thread_sleep_timeout(pebc,
+					SSDFS_PEB_THREAD_SLEEP_IO_LOAD,
+					thread->timeout);
+		thread->timeout = min_t(u64, thread->timeout * 2,
 					(u64)SSDFS_DEFAULT_TIMEOUT);
-			break;
+		return;
 
-		case SSDFS_WAIT_IDLE_STATE:
-			wait_event_interruptible_timeout(*wait_queue,
-						kthread_should_stop(),
-						HZ);
+	case SSDFS_FSCK_WAIT_IDLE_STATE:
+		ssdfs_peb_fsck_thread_sleep_timeout(pebc,
+					SSDFS_PEB_THREAD_SLEEP_IDLE,
+					HZ);
+		return;
 
-			if (kthread_should_stop())
-				goto repeat;
-			break;
-
-		default:
-			err = -ERANGE;
-			SSDFS_ERR("unexpected strategy %#x\n",
-				  fsck_strategy);
-			goto sleep_failed_fsck_thread;
-		}
-	} while (fsck_strategy == SSDFS_FSCK_WAIT_IDLE_STATE);
+	default:
+		thread->err = -ERANGE;
+		SSDFS_ERR("unexpected strategy %#x\n",
+			  fsck_strategy);
+		ssdfs_peb_thread_prepare_sleep(pebc, type,
+						SSDFS_PEB_THREAD_FAILED, NULL);
+		return;
+	}
 
 do_fsck_check_now:
-	if (kthread_should_stop())
-		goto repeat;
-
-
-/* TODO: add main logic */
+	/* TODO: add main logic */
 
 sleep_fsck_thread:
-	DEFINE_WAIT_FUNC(wait, woken_wake_function);
-	add_wait_queue(wait_queue, &wait);
-	if (!FSCK_THREAD_WAKE_CONDITION(pebc)) {
-		if (!signal_pending(current)) {
-			wait_woken(&wait, TASK_INTERRUPTIBLE,
-				   SSDFS_DEFAULT_TIMEOUT);
-		}
-	}
-	remove_wait_queue(wait_queue, &wait);
-	goto repeat;
-
-sleep_failed_fsck_thread:
-	wait_event_interruptible(*wait_queue,
-				 FSCK_FAILED_THREAD_WAKE_CONDITION());
-	goto repeat;
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_SLEEPING, NULL);
 }

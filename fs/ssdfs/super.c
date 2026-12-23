@@ -151,6 +151,70 @@ static int ssdfs_freeze_fs(struct super_block *sb);
 static int ssdfs_unfreeze_fs(struct super_block *sb);
 static void ssdfs_shutdown(struct super_block *sb);
 static void ssdfs_put_super(struct super_block *sb);
+
+/*
+ * Maximum number of concurrently executed work items in every
+ * workqueue of PEB containers' threads. It limits the number
+ * of workers that PEB containers' threads use. Zero means
+ * the default value of the workqueue subsystem.
+ */
+static int peb_wq_max_active = SSDFS_PEB_WQ_DEFAULT_MAX_ACTIVE;
+module_param(peb_wq_max_active, int, 0444);
+MODULE_PARM_DESC(peb_wq_max_active,
+		 "Max active work items in every workqueue of PEBs' threads");
+
+static const char * const ssdfs_peb_wq_name[SSDFS_PEB_WQ_TYPE_MAX] = {
+	"maptbl",	/* SSDFS_PEB_MAPTBL_WQ */
+	"read",		/* SSDFS_PEB_READ_WQ */
+	"mflush",	/* SSDFS_PEB_METADATA_FLUSH_WQ */
+	"dflush",	/* SSDFS_PEB_USER_DATA_FLUSH_WQ */
+};
+
+/*
+ * ssdfs_create_peb_workqueues() - create workqueues of PEBs' threads
+ * @fsi: pointer on shared file system object
+ */
+static
+int ssdfs_create_peb_workqueues(struct ssdfs_fs_info *fsi)
+{
+	unsigned int flags = WQ_UNBOUND | WQ_MEM_RECLAIM;
+	int max_active = peb_wq_max_active;
+	int i;
+
+	if (max_active < 0 || max_active > WQ_MAX_ACTIVE)
+		max_active = 0;
+
+	for (i = 0; i < SSDFS_PEB_WQ_TYPE_MAX; i++) {
+		fsi->peb_wq[i] = alloc_workqueue("ssdfs-%s-%s", flags,
+						 max_active,
+						 ssdfs_peb_wq_name[i],
+						 fsi->sb->s_id);
+		if (!fsi->peb_wq[i]) {
+			SSDFS_ERR("fail to create workqueue %s\n",
+				  ssdfs_peb_wq_name[i]);
+			return -ENOMEM;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * ssdfs_destroy_peb_workqueues() - destroy workqueues of PEBs' threads
+ * @fsi: pointer on shared file system object
+ */
+static
+void ssdfs_destroy_peb_workqueues(struct ssdfs_fs_info *fsi)
+{
+	int i;
+
+	for (i = 0; i < SSDFS_PEB_WQ_TYPE_MAX; i++) {
+		if (fsi->peb_wq[i]) {
+			destroy_workqueue(fsi->peb_wq[i]);
+			fsi->peb_wq[i] = NULL;
+		}
+	}
+}
 static void ssdfs_check_memory_leaks(void);
 
 static void init_once(void *foo)
@@ -3369,8 +3433,17 @@ static int __ssdfs_commit_sb_log(struct super_block *sb,
 
 	if (fsi->sb_snapi.need_snapshot_sb) {
 		err = ssdfs_write_sb_snapshot_header(sb, folio);
-		if (err)
-			goto free_folio;
+		if (unlikely(err)) {
+			/*
+			 * The snapshot log is optional. But the superblock
+			 * log without the footer is corrupted. So, finish
+			 * the superblock log anyway.
+			 */
+			SSDFS_ERR("fail to write snapshot log's header: "
+				  "err %d\n", err);
+			fsi->sb_snapi.need_snapshot_sb = false;
+			err = 0;
+		}
 	}
 
 	/* write log footer */
@@ -3393,8 +3466,12 @@ static int __ssdfs_commit_sb_log(struct super_block *sb,
 
 	if (fsi->sb_snapi.need_snapshot_sb) {
 		err = ssdfs_write_sb_snapshot_footer(sb, folio);
-		if (err)
-			goto free_folio;
+		if (unlikely(err)) {
+			/* the superblock log has been committed already */
+			SSDFS_ERR("fail to write snapshot log's footer: "
+				  "err %d\n", err);
+			err = 0;
+		}
 	}
 
 	fsi->sb_snapi.need_snapshot_sb = false;
@@ -3412,6 +3489,49 @@ release_body:
 	ssdfs_folio_vector_destroy(&body);
 
 	return err;
+}
+
+/*
+ * ssdfs_cancel_sb_snapshot_log() - cancel the planned snapshot log
+ * @fsi: pointer on shared file system object
+ *
+ * The place of the snapshot log is reserved by
+ * ssdfs_define_next_sb_log_place() before the commit.
+ * If the snapshot log will not be written, then the reserved
+ * place has to be given back. Otherwise, the hole in the snapshot
+ * segment is left. The search of the latest snapshot log stops
+ * on the first empty block during the next mount. As a result,
+ * the next snapshot log is written into the place before the hole
+ * and the following one fails because the block contains data.
+ *
+ * The superblock log is committed for every copy of superblock
+ * segment, but only the first commit writes the snapshot log.
+ * So, the place is given back only if the snapshot log is planned.
+ */
+static
+void ssdfs_cancel_sb_snapshot_log(struct ssdfs_fs_info *fsi)
+{
+	struct ssdfs_peb_extent *last_log = &fsi->sb_snapi.last_log;
+
+	if (!fsi->sb_snapi.need_snapshot_sb)
+		return;
+
+	fsi->sb_snapi.need_snapshot_sb = false;
+
+	if (last_log->page_offset < last_log->pages_count) {
+		SSDFS_WARN("invalid snapshot log place: "
+			   "page_offset %u, pages_count %u\n",
+			   last_log->page_offset,
+			   last_log->pages_count);
+		return;
+	}
+
+	last_log->page_offset -= last_log->pages_count;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("last_log (page_offset %u, pages_count %u)\n",
+		  last_log->page_offset, last_log->pages_count);
+#endif /* CONFIG_SSDFS_DEBUG */
 }
 
 /*
@@ -3452,7 +3572,7 @@ static int ssdfs_commit_sb_log(struct super_block *sb,
 		switch (atomic_read(&req->result.state)) {
 		case SSDFS_REQ_CREATED:
 		case SSDFS_REQ_STARTED:
-			fsi->sb_snapi.need_snapshot_sb = false;
+			ssdfs_cancel_sb_snapshot_log(fsi);
 			break;
 
 		case SSDFS_REQ_FINISHED:
@@ -3464,7 +3584,7 @@ static int ssdfs_commit_sb_log(struct super_block *sb,
 			SSDFS_ERR("erase and re-write request failed\n");
 			ssdfs_request_free(fsi->sb_snapi.req, NULL);
 			fsi->sb_snapi.req = NULL;
-			fsi->sb_snapi.need_snapshot_sb = false;
+			ssdfs_cancel_sb_snapshot_log(fsi);
 			break;
 
 		default:
@@ -3472,7 +3592,7 @@ static int ssdfs_commit_sb_log(struct super_block *sb,
 				  atomic_read(&req->result.state));
 			ssdfs_request_free(fsi->sb_snapi.req, NULL);
 			fsi->sb_snapi.req = NULL;
-			fsi->sb_snapi.need_snapshot_sb = false;
+			ssdfs_cancel_sb_snapshot_log(fsi);
 			break;
 		}
 	}
@@ -3937,6 +4057,10 @@ static int ssdfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	fs_info->sb = sb;
 	sb->s_fs_info = fs_info;
+
+	err = ssdfs_create_peb_workqueues(fs_info);
+	if (unlikely(err))
+		return err;
 
 #ifdef CONFIG_SSDFS_MEMORY_LEAKS_ACCOUNTING
 	atomic64_set(&fs_info->ssdfs_writeback_folios, 0);
@@ -5294,6 +5418,7 @@ static void kill_ssdfs_sb(struct super_block *sb)
 #endif
 
 	if (sb->s_fs_info) {
+		ssdfs_destroy_peb_workqueues(SSDFS_FS_I(sb));
 		kfree(sb->s_fs_info);
 		sb->s_fs_info = NULL;
 	}

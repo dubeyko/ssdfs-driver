@@ -27,6 +27,7 @@
 #include <linux/slab.h>
 #include <linux/kthread.h>
 #include <linux/folio_batch.h>
+#include <linux/random.h>
 
 #include "peb_mapping_queue.h"
 #include "peb_mapping_table_cache.h"
@@ -429,12 +430,16 @@ void ssdfs_destroy_init_env(struct ssdfs_read_init_env *env)
  * @pebi: pointer on PEB object
  *
  * This method tries to release the used folios from the folio
- * array upon the init has been finished.
+ * array upon the init has been finished. The folios of the current
+ * log are kept in the cache. As a result, the cache of PEB with
+ * opened log is never empty.
  *
  * RETURN:
- * [success]
+ * [success] - some folios have been released.
  * [failure] - error code:
  *
+ * %-ENODATA    - nothing has been released (cache is empty or
+ *                contains the current log's folios only).
  * %-ERANGE     - internal error.
  */
 static
@@ -444,6 +449,7 @@ int __ssdfs_peb_release_folios(struct ssdfs_peb_info *pebi)
 	u16 last_log_start_block = U16_MAX;
 	u16 log_blocks = 0;
 	pgoff_t start, end;
+	unsigned long folios_before, folios_after;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -477,6 +483,8 @@ int __ssdfs_peb_release_folios(struct ssdfs_peb_info *pebi)
 	log_blocks = pebi->log_blocks;
 	ssdfs_peb_current_log_unlock(pebi);
 
+	folios_before = READ_ONCE(pebi->cache.folios_count);
+
 	if (last_log_start_block > 0 && last_log_start_block <= log_blocks) {
 		start = 0;
 		end = last_log_start_block - 1;
@@ -495,10 +503,25 @@ int __ssdfs_peb_release_folios(struct ssdfs_peb_info *pebi)
 		}
 	}
 
+	folios_after = READ_ONCE(pebi->cache.folios_count);
+
 	if (!err && is_ssdfs_folio_array_empty(&pebi->cache)) {
 		err = -ENODATA;
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("cache is empty: "
+			  "seg_id %llu, peb_index %u, peb_id %llu\n",
+			  pebi->pebc->parent_si->seg_id,
+			  pebi->pebc->peb_index,
+			  pebi->peb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+	} else if (!err && folios_after >= folios_before) {
+		/*
+		 * The cache contains the current log's folios only.
+		 * Nothing can be released till the next log.
+		 */
+		err = -ENODATA;
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("nothing has been released: "
 			  "seg_id %llu, peb_index %u, peb_id %llu\n",
 			  pebi->pebc->parent_si->seg_id,
 			  pebi->pebc->peb_index,
@@ -510,24 +533,24 @@ int __ssdfs_peb_release_folios(struct ssdfs_peb_info *pebi)
 }
 
 /*
- * ssdfs_peb_release_folios_after_init() - release memory folios
+ * ssdfs_peb_release_folios() - release memory folios
  * @pebc: pointer on PEB container
- * @req: read request
  *
  * This method tries to release the used folios from the folio
  * array upon the init has been finished.
  *
  * RETURN:
- * [success]
+ * [success] - some folios have been released.
  * [failure] - error code:
  *
+ * %-ENODATA    - nothing has been released.
  * %-ERANGE     - internal error.
  */
 static
 int ssdfs_peb_release_folios(struct ssdfs_peb_container *pebc)
 {
 	struct ssdfs_peb_info *pebi;
-	int err1 = 0, err2 = 0;
+	int err1 = -ENODATA, err2 = -ENODATA;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!pebc || !pebc->parent_si || !pebc->parent_si->fsi);
@@ -544,7 +567,7 @@ int ssdfs_peb_release_folios(struct ssdfs_peb_container *pebc)
 		err1 = __ssdfs_peb_release_folios(pebi);
 		if (err1 == -ENODATA) {
 #ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("cache is empty: "
+			SSDFS_DBG("nothing to release: "
 				  "seg_id %llu, peb_index %u\n",
 				  pebi->pebc->parent_si->seg_id,
 				  pebi->pebc->peb_index);
@@ -562,7 +585,7 @@ int ssdfs_peb_release_folios(struct ssdfs_peb_container *pebc)
 		err2 = __ssdfs_peb_release_folios(pebi);
 		if (err2 == -ENODATA) {
 #ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("cache is empty: "
+			SSDFS_DBG("nothing to release: "
 				  "seg_id %llu, peb_index %u\n",
 				  pebi->pebc->parent_si->seg_id,
 				  pebi->pebc->peb_index);
@@ -14149,7 +14172,7 @@ int ssdfs_peb_init_segbmap_object(struct ssdfs_peb_container *pebc,
 
 	err1 = ssdfs_peb_release_folios(pebc);
 	if (err1 == -ENODATA) {
-		SSDFS_DBG("PEB cache is empty\n");
+		SSDFS_DBG("nothing to release in PEB cache\n");
 	} else if (unlikely(err1)) {
 		SSDFS_ERR("fail to release pages: err %d\n",
 			  err1);
@@ -14602,7 +14625,7 @@ end_init:
 	{
 		int err1 = ssdfs_peb_release_folios(pebc);
 		if (err1 == -ENODATA) {
-			SSDFS_DBG("PEB cache is empty\n");
+			SSDFS_DBG("nothing to release in PEB cache\n");
 		} else if (unlikely(err1)) {
 			SSDFS_ERR("fail to release folios: err %d\n",
 				  err1);
@@ -15643,32 +15666,230 @@ bool should_ssdfs_segment_be_destroyed(struct ssdfs_segment_info *si)
 	return true;
 }
 
+#define READ_THREAD_SHOULD_STOP(pebc) \
+	(ssdfs_peb_thread_should_stop(pebc, SSDFS_PEB_READ_THREAD))
 #define READ_THREAD_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || \
+	(READ_THREAD_SHOULD_STOP(pebc) || \
 	 !is_ssdfs_requests_queue_empty(READ_RQ_PTR(pebc)))
-#define READ_FAILED_THREAD_WAKE_CONDITION() \
-	(kthread_should_stop())
+#define READ_FAILED_THREAD_WAKE_CONDITION(pebc) \
+	(READ_THREAD_SHOULD_STOP(pebc))
 #define READ_THREAD_WAKEUP_TIMEOUT	(msecs_to_jiffies(3000))
 
 /*
- * ssdfs_peb_read_thread_func() - main fuction of read thread
- * @data: pointer on data object
+ * ssdfs_read_thread_jittered_timeout() - add random jitter to timeout
+ * @timeout: thread's timeout in jiffies
  *
- * This function is main fuction of read thread.
+ * Idle PEBs reach the maximum timeout (SSDFS_DEFAULT_TIMEOUT) and
+ * all of them wake up at the same time. The jitter decreases
+ * the timeout by random value in the range [0, @timeout / 4).
+ * As a result, the wake ups of different PEBs are spread in time.
+ * The timeout is never longer than @timeout.
+ */
+static inline
+unsigned long ssdfs_read_thread_jittered_timeout(u64 timeout)
+{
+	u32 range = (u32)min_t(u64, timeout / 4, U32_MAX);
+
+	if (range == 0)
+		return (unsigned long)timeout;
+
+	return (unsigned long)(timeout - get_random_u32_below(range));
+}
+
+/*
+ * ssdfs_read_thread_idle_timeout() - define timeout of idle read thread
+ * @pebc: pointer on PEB container
+ *
+ * The read thread with empty PEBs' caches needs to wake up only
+ * to check the necessity to destroy the segment object
+ * (should_ssdfs_segment_be_destroyed()). This method defines
+ * the timeout till the moment when the segment object can be
+ * destroyed.
  *
  * RETURN:
- * [success]
- * [failure] - error code:
- *
- * %-EINVAL     - invalid input.
+ * timeout in jiffies or 0 if the thread doesn't need to wake up
+ * by timeout (segment object is never destroyed or it is under
+ * destruction already).
  */
-int ssdfs_peb_read_thread_func(void *data)
+static
+unsigned long ssdfs_read_thread_idle_timeout(struct ssdfs_peb_container *pebc)
+{
+	struct ssdfs_segment_info *si = pebc->parent_si;
+	struct ssdfs_fs_info *fsi = si->fsi;
+	u64 cur_cno;
+	u64 future_request_cno;
+	u64 threshold;
+	u64 remaining;
+	u64 timeout;
+
+	switch (si->seg_type) {
+	case SSDFS_SEGBMAP_SEG_TYPE:
+	case SSDFS_MAPTBL_SEG_TYPE:
+		/* segment object is never destroyed */
+		return 0;
+
+	case SSDFS_LEAF_NODE_SEG_TYPE:
+		threshold = SSDFS_DEFAULT_TIMEOUT_NS *
+				SSDFS_LEAF_NODE_TIME_FACTOR;
+		break;
+
+	case SSDFS_HYBRID_NODE_SEG_TYPE:
+		threshold = SSDFS_DEFAULT_TIMEOUT_NS *
+				SSDFS_HYBRID_NODE_TIME_FACTOR;
+		break;
+
+	case SSDFS_INDEX_NODE_SEG_TYPE:
+		threshold = SSDFS_DEFAULT_TIMEOUT_NS *
+				SSDFS_INDEX_NODE_TIME_FACTOR;
+		break;
+
+	case SSDFS_USER_DATA_SEG_TYPE:
+		threshold = SSDFS_DEFAULT_TIMEOUT_NS *
+				SSDFS_USER_DATA_TIME_FACTOR;
+		break;
+
+	default:
+		return SSDFS_DEFAULT_TIMEOUT;
+	}
+
+	switch (atomic_read(&si->obj_state)) {
+	case SSDFS_SEG_OBJECT_PRE_DELETED:
+		/* segment object is under destruction already */
+		return 0;
+
+	case SSDFS_CURRENT_SEG_OBJECT:
+		/* check later, current segment can be changed */
+		return SSDFS_DEFAULT_TIMEOUT;
+
+	default:
+		/* continue logic */
+		break;
+	}
+
+	if (ssdfs_segment_tree_get_segs_count(fsi) >
+				ssdfs_seg_objects_max_threshold(fsi)) {
+		/* segment object can be destroyed right now */
+		return READ_THREAD_WAKEUP_TIMEOUT;
+	}
+
+	spin_lock(&si->protection.cno_lock);
+	future_request_cno = si->protection.future_request_cno;
+	spin_unlock(&si->protection.cno_lock);
+
+	cur_cno = ssdfs_current_cno(fsi->sb);
+
+	if (cur_cno <= future_request_cno)
+		remaining = threshold + (future_request_cno - cur_cno);
+	else if ((cur_cno - future_request_cno) < threshold)
+		remaining = threshold - (cur_cno - future_request_cno);
+	else {
+		/*
+		 * Segment object is old enough but it has not been
+		 * destroyed (for example, it has dirty data or users).
+		 * Check it later.
+		 */
+		return ssdfs_read_thread_jittered_timeout(SSDFS_DEFAULT_TIMEOUT);
+	}
+
+	/* wake up after the threshold */
+	timeout = nsecs_to_jiffies64(remaining) + READ_THREAD_WAKEUP_TIMEOUT;
+	timeout = max_t(u64, timeout, READ_THREAD_WAKEUP_TIMEOUT);
+	timeout = min_t(u64, timeout, MAX_JIFFY_OFFSET);
+
+	return (unsigned long)timeout;
+}
+
+/*
+ * is_ssdfs_peb_container_cache_empty() - check that PEBs' caches are empty
+ * @pebc: pointer on PEB container
+ *
+ * This method checks that source and destination PEBs (if any)
+ * have no folios in the cache. Empty PEB container has no
+ * cache at all. The PEB container's lock is not waited because
+ * the lock's owner can wait for the read thread. The cache is
+ * considered as not empty if the lock is not acquired.
+ */
+static
+bool is_ssdfs_peb_container_cache_empty(struct ssdfs_peb_container *pebc)
+{
+	bool is_empty = true;
+
+	if (!down_read_trylock(&pebc->lock))
+		return false;
+
+	if (pebc->src_peb &&
+	    !is_ssdfs_folio_array_empty(&pebc->src_peb->cache))
+		is_empty = false;
+	else if (pebc->dst_peb &&
+		 !is_ssdfs_folio_array_empty(&pebc->dst_peb->cache))
+		is_empty = false;
+
+	up_read(&pebc->lock);
+
+	return is_empty;
+}
+
+/*
+ * ssdfs_peb_cache_first_folio_added() - restart timeout of PEB cache release
+ * @priv: pointer on PEB object
+ *
+ * The method is called when the first folio has been added into
+ * the empty PEB's cache. The read thread sleeps without timeout
+ * of the cache release while the PEBs' caches are empty. Queue
+ * the read thread with initial timeout to release the cache later.
+ * If the thread sleeps with timeout of the segment's destruction
+ * check, then wake up the thread immediately. The thread restarts
+ * the timeout of the cache release.
+ */
+void ssdfs_peb_cache_first_folio_added(void *priv)
+{
+	struct ssdfs_peb_info *pebi = priv;
+	struct ssdfs_peb_container *pebc;
+	struct ssdfs_peb_thread *thread;
+	struct workqueue_struct *wq;
+
+	if (!pebi || !pebi->pebc)
+		return;
+
+	pebc = pebi->pebc;
+
+	if (!ssdfs_peb_thread_is_started(pebc, SSDFS_PEB_READ_THREAD))
+		return;
+
+	thread = &pebc->thread[SSDFS_PEB_READ_THREAD];
+	wq = READ_ONCE(thread->wq);
+	if (!wq)
+		return;
+
+	if (timer_pending(&thread->dwork.timer)) {
+		/*
+		 * The thread sleeps with timeout of the segment's
+		 * destruction check that can be long. Wake up
+		 * the thread to restart the timeout from the initial
+		 * value. Immediate wake up never delays a pending
+		 * wake up.
+		 */
+		mod_delayed_work(wq, &thread->dwork, 0);
+	} else
+		queue_delayed_work(wq, &thread->dwork, READ_THREAD_WAKEUP_TIMEOUT);
+}
+
+/*
+ * ssdfs_peb_read_thread_func() - main fuction of read thread
+ * @pebc: pointer on PEB container
+ *
+ * This function executes one step of read thread's logic.
+ * The step ends when the thread needs to sleep. The thread
+ * is woken up by the segment's read wait queue or by timeout.
+ */
+void ssdfs_peb_read_thread_func(struct ssdfs_peb_container *pebc)
 {
 	struct ssdfs_fs_info *fsi;
-	struct ssdfs_peb_container *pebc = data;
+	struct ssdfs_peb_thread *thread;
 	wait_queue_head_t *wait_queue;
 	struct ssdfs_segment_request *req;
-	u64 timeout = READ_THREAD_WAKEUP_TIMEOUT;
+	int type = SSDFS_PEB_READ_THREAD;
+	bool has_processed_requests = false;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -15683,11 +15904,30 @@ int ssdfs_peb_read_thread_func(void *data)
 
 	fsi = pebc->parent_si->fsi;
 	wait_queue = &pebc->parent_si->wait_queue[SSDFS_PEB_READ_THREAD];
+	thread = &pebc->thread[SSDFS_PEB_READ_THREAD];
+
+	switch (thread->sleep_state) {
+	case SSDFS_PEB_THREAD_INIT:
+		thread->timeout = READ_THREAD_WAKEUP_TIMEOUT;
+		ssdfs_peb_thread_awake(pebc, type);
+		break;
+
+	case SSDFS_PEB_THREAD_SLEEPING:
+		ssdfs_peb_thread_awake(pebc, type);
+		goto process_wake_up;
+
+	case SSDFS_PEB_THREAD_FAILED:
+		goto check_failed_thread_wake_up;
+
+	default:
+		/* continue logic */
+		break;
+	}
 
 repeat:
-	if (kthread_should_stop()) {
-		complete_all(&pebc->thread[SSDFS_PEB_READ_THREAD].full_stop);
-		return err;
+	if (READ_THREAD_SHOULD_STOP(pebc)) {
+		ssdfs_peb_thread_finish(pebc, type, err);
+		return;
 	}
 
 	if (is_ssdfs_requests_queue_empty(&pebc->read_rq))
@@ -15720,31 +15960,75 @@ repeat:
 		}
 
 		ssdfs_finish_read_request(pebc, req, wait_queue, err);
+		has_processed_requests = true;
 	} while (!is_ssdfs_requests_queue_empty(&pebc->read_rq));
 
 sleep_read_thread:
-	wake_up_all(wait_queue);
+	/*
+	 * Wake up the waiters of processed requests only.
+	 * Otherwise, the threads of other PEBs in the segment
+	 * will wake up this thread again and again.
+	 */
+	if (has_processed_requests) {
+		has_processed_requests = false;
+		wake_up_all(wait_queue);
+	}
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("seg %llu, peb_index %u, timeout %llu\n",
 		  pebc->parent_si->seg_id, pebc->peb_index,
-		  timeout);
+		  thread->timeout);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	DEFINE_WAIT_FUNC(wait, woken_wake_function);
-	add_wait_queue(wait_queue, &wait);
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_SLEEPING, NULL);
 	if (!READ_THREAD_WAKE_CONDITION(pebc)) {
-		if (!signal_pending(current)) {
-			wait_woken(&wait, TASK_INTERRUPTIBLE, timeout);
+		if (is_ssdfs_peb_container_cache_empty(pebc)) {
+			unsigned long idle_timeout;
+
+			/*
+			 * PEBs' caches have no folios to release.
+			 * The thread needs to wake up only to check
+			 * the necessity to destroy the segment object.
+			 * The thread is woken up by request, by stop
+			 * request or by adding the first folio into
+			 * PEB's cache (see
+			 * ssdfs_peb_cache_first_folio_added()) too.
+			 * Then, the timeout starts from the initial value.
+			 */
+			thread->timeout = READ_THREAD_WAKEUP_TIMEOUT;
+
+			idle_timeout = ssdfs_read_thread_idle_timeout(pebc);
+			if (idle_timeout > 0) {
+				ssdfs_peb_thread_schedule_timeout(pebc, type,
+								  idle_timeout);
+			}
+
+			return;
 		}
+
+		ssdfs_peb_thread_schedule_timeout(pebc, type,
+			ssdfs_read_thread_jittered_timeout(thread->timeout));
+		return;
 	}
-	remove_wait_queue(wait_queue, &wait);
+	ssdfs_peb_thread_awake(pebc, type);
+
+process_wake_up:
+	if (READ_THREAD_SHOULD_STOP(pebc)) {
+		/* nothing should be done before stop */
+		goto repeat;
+	}
 
 	if (!is_ssdfs_requests_queue_empty(&pebc->read_rq)) {
 		/* do requests processing */
 		goto repeat;
 	} else {
-		if (should_ssdfs_segment_be_destroyed(pebc->parent_si)) {
+		/*
+		 * Don't wait the end of segment's initialization because
+		 * it blocks the worker. Check it after next wake up.
+		 */
+		if (is_ssdfs_segment_ready_for_requests(pebc->parent_si) &&
+		    should_ssdfs_segment_be_destroyed(pebc->parent_si)) {
 			struct ssdfs_seg_object_info *soi = NULL;
 			struct ssdfs_seg_objects_queue *rq = NULL;
 			int thread_type = SSDFS_DESTROY_SEG_GC_THREAD;
@@ -15783,18 +16067,19 @@ continue_normal_flow:
 			err = ssdfs_peb_release_folios(pebc);
 			if (err == -ENODATA) {
 				err = 0;
-				timeout = min_t(u64, timeout * 2,
+				thread->timeout = min_t(u64,
+						thread->timeout * 2,
 						(u64)SSDFS_DEFAULT_TIMEOUT);
 			} else if (unlikely(err)) {
 				SSDFS_ERR("fail to release folios: "
 					  "err %d\n", err);
 				err = 0;
 			} else
-				timeout = READ_THREAD_WAKEUP_TIMEOUT;
+				thread->timeout = READ_THREAD_WAKEUP_TIMEOUT;
 		}
 
 		if (!is_ssdfs_requests_queue_empty(&pebc->read_rq) ||
-		    kthread_should_stop())
+		    READ_THREAD_SHOULD_STOP(pebc))
 			goto repeat;
 		else
 			goto sleep_read_thread;
@@ -15802,7 +16087,12 @@ continue_normal_flow:
 
 sleep_failed_read_thread:
 	ssdfs_peb_release_folios(pebc);
-	wait_event_interruptible(*wait_queue,
-			READ_FAILED_THREAD_WAKE_CONDITION());
-	goto repeat;
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_FAILED, NULL);
+
+check_failed_thread_wake_up:
+	if (READ_FAILED_THREAD_WAKE_CONDITION(pebc)) {
+		ssdfs_peb_thread_awake(pebc, type);
+		goto repeat;
+	}
 }

@@ -331,6 +331,28 @@ struct ssdfs_user_data_segs_list {
 };
 
 /*
+ * Workqueues of PEB containers' threads.
+ *
+ * Threads of the same class can wait for each other's activity
+ * and threads of different classes are placed into different
+ * workqueues. Flush threads wait for read threads to finish segment
+ * initialization. Flush threads of all PEBs, except the mapping
+ * table's ones, wait for the mapping table's flush to end. So, the
+ * mapping table's threads, read threads, metadata flush threads and
+ * user data flush threads cannot exhaust the active work items' limit
+ * of each other's workqueue.
+ */
+enum {
+	SSDFS_PEB_MAPTBL_WQ,
+	SSDFS_PEB_READ_WQ,
+	SSDFS_PEB_METADATA_FLUSH_WQ,
+	SSDFS_PEB_USER_DATA_FLUSH_WQ,
+	SSDFS_PEB_WQ_TYPE_MAX
+};
+
+#define SSDFS_PEB_WQ_DEFAULT_MAX_ACTIVE		(256)
+
+/*
  * struct ssdfs_fs_info - in-core fs information
  * @log_pagesize: log2(page size)
  * @pagesize: page size in bytes
@@ -368,6 +390,7 @@ struct ssdfs_user_data_segs_list {
  * @global_fs_state: global state of the file system
  * @global_fs_flags: runtime flags of the file system (SSDFS_FLAGS_*_BIT)
  * @mount_end: completion of the mount operation
+ * @peb_wq: workqueues of PEB containers' threads
  * @volume_state_lock: lock for mutable volume metadata
  * @free_pages: free pages count on the volume
  * @reserved_new_user_data_pages: reserved pages of growing files' content
@@ -487,6 +510,8 @@ struct ssdfs_fs_info {
 	atomic_t global_fs_state;
 	unsigned long global_fs_flags;
 	struct completion mount_end;
+
+	struct workqueue_struct *peb_wq[SSDFS_PEB_WQ_TYPE_MAX];
 
 	spinlock_t volume_state_lock;
 	u64 free_pages;

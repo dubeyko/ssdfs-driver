@@ -541,6 +541,11 @@ int __ssdfs_define_next_peb_migration_id(int prev_id);
 int ssdfs_define_next_peb_migration_id(struct ssdfs_peb_info *src_peb);
 int ssdfs_define_prev_peb_migration_id(struct ssdfs_peb_info *pebi);
 
+/*
+ * PEB read thread's API
+ */
+void ssdfs_peb_cache_first_folio_added(void *priv);
+
 #ifdef CONFIG_SSDFS_PEB_DEDUPLICATION
 bool is_ssdfs_block_duplicated(struct ssdfs_peb_info *pebi,
 				struct ssdfs_segment_request *req,

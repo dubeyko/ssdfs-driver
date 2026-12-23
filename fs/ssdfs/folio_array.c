@@ -291,6 +291,30 @@ bool is_ssdfs_folio_array_empty(struct ssdfs_folio_array *array)
 EXPORT_SYMBOL_IF_KUNIT(is_ssdfs_folio_array_empty);
 
 /*
+ * ssdfs_folio_array_set_first_folio_notify() - set notification
+ * @array: folio array object
+ * @first_folio_added: notification method
+ * @priv: private data of the notification
+ *
+ * This method sets the notification that is called when a folio
+ * has been added into the empty folio array. The notification is
+ * called without holding the folio array's lock.
+ */
+void ssdfs_folio_array_set_first_folio_notify(struct ssdfs_folio_array *array,
+					void (*first_folio_added)(void *priv),
+					void *priv)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!array);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	down_write(&array->lock);
+	array->first_folio_added = first_folio_added;
+	array->notify_priv = priv;
+	up_write(&array->lock);
+}
+
+/*
  * ssdfs_folio_array_get_last_folio_index() - get latest folio index
  * @array: folio array object
  *
@@ -334,6 +358,8 @@ int ssdfs_folio_array_add_folio(struct ssdfs_folio_array *array,
 			      struct folio *folio,
 			      unsigned long folio_index)
 {
+	void (*first_folio_added)(void *priv) = NULL;
+	void *notify_priv = NULL;
 	int capacity;
 	int err = 0;
 
@@ -399,6 +425,12 @@ int ssdfs_folio_array_add_folio(struct ssdfs_folio_array *array,
 
 	folio->index = folio_index;
 	ssdfs_farray_account_folio(folio);
+
+	if (array->folios_count == 0) {
+		first_folio_added = array->first_folio_added;
+		notify_priv = array->notify_priv;
+	}
+
 	array->folios_count++;
 
 	if (array->last_folio >= SSDFS_FOLIO_ARRAY_INVALID_LAST_FOLIO)
@@ -413,6 +445,9 @@ int ssdfs_folio_array_add_folio(struct ssdfs_folio_array *array,
 
 finish_add_folio:
 	up_write(&array->lock);
+
+	if (!err && first_folio_added)
+		first_folio_added(notify_priv);
 
 	return err;
 }

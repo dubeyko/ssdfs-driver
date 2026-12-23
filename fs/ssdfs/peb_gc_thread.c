@@ -1312,24 +1312,53 @@ bool is_seg2req_pair_array_exhausted(struct ssdfs_seg2req_pair_array *array)
 }
 
 /*
+ * ssdfs_gc_show_request() - show the state of request
+ * @si: pointer on segment object
+ * @req: segment request
+ */
+static inline
+void ssdfs_gc_show_request(struct ssdfs_segment_info *si,
+			   struct ssdfs_segment_request *req)
+{
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("request is still in progress: "
+		  "seg %llu, ino %llu, logical_offset %llu, "
+		  "cmd %#x, type %#x, result.state %#x, "
+		  "refs_count %d\n",
+		  si->seg_id, req->extent.ino,
+		  req->extent.logical_offset,
+		  req->private.cmd, req->private.type,
+		  atomic_read(&req->result.state),
+		  atomic_read(&req->private.refs_count));
+#endif /* CONFIG_SSDFS_DEBUG */
+}
+
+/*
  * ssdfs_gc_check_request() - check request
  * @si: pointer on segment object
  * @req: segment request
  *
- * This method tries to check the state of request.
+ * This method waits the end of request's execution and
+ * the moment when the flush thread drops the reference
+ * on the request. The request belongs to the flush thread's
+ * queue until the flush thread finishes it. So, the request
+ * cannot be freed before this moment. The slow storage device
+ * could require a lot of time for processing the queue.
+ * As a result, the method waits without timeout.
  *
  * RETURN:
  * [success]
  * [failure] - error code:
  *
  * %-ERANGE     - internal error.
+ * %-ERESTARTSYS - waiting was interrupted by fatal signal.
  */
 static
 int ssdfs_gc_check_request(struct ssdfs_segment_info *si,
 			   struct ssdfs_segment_request *req)
 {
 	wait_queue_head_t *wq = NULL;
-	int res;
+	long res;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -1338,83 +1367,26 @@ int ssdfs_gc_check_request(struct ssdfs_segment_info *si,
 	SSDFS_DBG("seg %llu\n", si->seg_id);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-check_req_state:
-	switch (atomic_read(&req->result.state)) {
-	case SSDFS_REQ_CREATED:
-	case SSDFS_REQ_STARTED:
-		wq = &req->private.wait_queue;
+	wq = &req->private.wait_queue;
 
+	while (!has_request_been_executed(req)) {
 		res = wait_event_killable_timeout(*wq,
 					has_request_been_executed(req),
 					SSDFS_DEFAULT_TIMEOUT);
 		if (res < 0) {
-			err = res;
-			WARN_ON(1);
-		} else if (res > 1) {
-			/*
-			 * Condition changed before timeout
-			 */
-			goto check_req_state;
-		} else {
-			struct ssdfs_request_internal_data *ptr;
-
-			/* timeout is elapsed */
-			err = -ERANGE;
-			ptr = &req->private;
-
-			SSDFS_ERR("seg %llu, ino %llu, "
-				  "logical_offset %llu, "
-				  "cmd %#x, type %#x, "
-				  "result.state %#x, "
-				  "refs_count %#x\n",
-				si->seg_id,
-				req->extent.ino,
-				req->extent.logical_offset,
-				req->private.cmd,
-				req->private.type,
-				atomic_read(&req->result.state),
-				atomic_read(&ptr->refs_count));
-			WARN_ON(1);
+			SSDFS_ERR("waiting has been interrupted: "
+				  "seg %llu, err %ld\n",
+				  si->seg_id, res);
+			return (int)res;
+		} else if (res == 0) {
+			/* timeout is elapsed: keep waiting */
+			ssdfs_gc_show_request(si, req);
 		}
-		break;
+	}
 
+	switch (atomic_read(&req->result.state)) {
 	case SSDFS_REQ_FINISHED:
-		wq = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
-
-		if (request_not_referenced(req))
-			goto finish_check;
-
-		res = wait_event_killable_timeout(*wq,
-					    request_not_referenced(req),
-					    SSDFS_DEFAULT_TIMEOUT);
-		if (res < 0) {
-			err = res;
-			WARN_ON(1);
-		} else if (res > 1) {
-			/*
-			 * Condition changed before timeout
-			 */
-		} else {
-			struct ssdfs_request_internal_data *ptr;
-
-			/* timeout is elapsed */
-			err = -ERANGE;
-			ptr = &req->private;
-
-			SSDFS_ERR("seg %llu, ino %llu, "
-				  "logical_offset %llu, "
-				  "cmd %#x, type %#x, "
-				  "result.state %#x, "
-				  "refs_count %#x\n",
-				si->seg_id,
-				req->extent.ino,
-				req->extent.logical_offset,
-				req->private.cmd,
-				req->private.type,
-				atomic_read(&req->result.state),
-				atomic_read(&ptr->refs_count));
-			WARN_ON(1);
-		}
+		/* continue logic */
 		break;
 
 	case SSDFS_REQ_FAILED:
@@ -1429,16 +1401,35 @@ check_req_state:
 
 		SSDFS_ERR("flush request is failed: "
 			  "err %d\n", err);
-		goto finish_check;
+		break;
 
 	default:
-		err = -ERANGE;
 		SSDFS_ERR("invalid result's state %#x\n",
 			  atomic_read(&req->result.state));
-		goto finish_check;
+		return -ERANGE;
 	}
 
-finish_check:
+	/*
+	 * The flush thread finishes the request and
+	 * drops the reference on it after that.
+	 */
+	wq = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+
+	while (!request_not_referenced(req)) {
+		res = wait_event_killable_timeout(*wq,
+					request_not_referenced(req),
+					SSDFS_DEFAULT_TIMEOUT);
+		if (res < 0) {
+			SSDFS_ERR("waiting has been interrupted: "
+				  "seg %llu, err %ld\n",
+				  si->seg_id, res);
+			return (int)res;
+		} else if (res == 0) {
+			/* timeout is elapsed: keep waiting */
+			ssdfs_gc_show_request(si, req);
+		}
+	}
+
 	return err;
 }
 
@@ -1483,14 +1474,19 @@ void ssdfs_gc_wait_commit_logs_end(struct ssdfs_fs_info *fsi,
 			refs_count =
 				atomic_read(&pair->req->private.refs_count);
 			if (refs_count != 0) {
-				SSDFS_WARN("unexpected refs_count %d\n",
+				/*
+				 * The flush thread still keeps the request.
+				 * Freeing the request results in
+				 * use-after-free in the flush thread.
+				 * Leak the request instead.
+				 */
+				SSDFS_WARN("request is still referenced: "
+					   "seg %llu, refs_count %d\n",
+					   pair->si ? pair->si->seg_id :
+						U64_MAX,
 					   refs_count);
-#ifdef CONFIG_SSDFS_DEBUG
-				BUG();
-#endif /* CONFIG_SSDFS_DEBUG */
-			}
-
-			ssdfs_request_free(pair->req, pair->si);
+			} else
+				ssdfs_request_free(pair->req, pair->si);
 		} else {
 			SSDFS_ERR("request is NULL: "
 				  "item_index %d\n", i);

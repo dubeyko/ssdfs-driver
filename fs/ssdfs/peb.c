@@ -742,6 +742,10 @@ int ssdfs_peb_object_create(struct ssdfs_peb_info *pebi,
 		goto fail_conctruct_peb_obj;
 	}
 
+	ssdfs_folio_array_set_first_folio_notify(&pebi->cache,
+					ssdfs_peb_cache_first_folio_added,
+					pebi);
+
 	err = ssdfs_peb_current_log_prepare(pebi);
 	if (unlikely(err)) {
 		SSDFS_ERR("fail to prepare current log: err %d\n",

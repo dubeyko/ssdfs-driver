@@ -35,6 +35,8 @@
  * @last_folio: latest folio index
  * @order: allocation order of a particular sized block of memory
  * @folio_size: folio size in bytes
+ * @first_folio_added: notification about adding folio into empty array
+ * @notify_priv: private data of the notification
  */
 struct ssdfs_folio_array {
 	atomic_t state;
@@ -47,6 +49,9 @@ struct ssdfs_folio_array {
 	unsigned long last_folio;
 	unsigned order;
 	size_t folio_size;
+
+	void (*first_folio_added)(void *priv);
+	void *notify_priv;
 };
 
 /* Folio array states */
@@ -96,6 +101,9 @@ int ssdfs_create_folio_array(struct ssdfs_folio_array *array,
 void ssdfs_destroy_folio_array(struct ssdfs_folio_array *array);
 int ssdfs_reinit_folio_array(int capacity, struct ssdfs_folio_array *array);
 bool is_ssdfs_folio_array_empty(struct ssdfs_folio_array *array);
+void ssdfs_folio_array_set_first_folio_notify(struct ssdfs_folio_array *array,
+					void (*first_folio_added)(void *priv),
+					void *priv);
 unsigned long
 ssdfs_folio_array_get_last_folio_index(struct ssdfs_folio_array *array);
 int ssdfs_folio_array_add_folio(struct ssdfs_folio_array *array,

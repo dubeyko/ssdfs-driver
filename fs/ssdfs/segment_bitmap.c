@@ -126,9 +126,16 @@ ssdfs_segbmap_get_fragment_desc(struct ssdfs_segment_bmap *segbmap,
 		init_completion(&desc->init_end);
 		desc->segbmap = segbmap;
 
-		result = xa_store(&segbmap->desc_array,
-				  fragment_index, desc,
-				  GFP_NOFS);
+		/*
+		 * The search_lock can be held for read only. So, several
+		 * threads can try to allocate the same descriptor.
+		 * The xa_store() replaces the descriptor that could be
+		 * already in use by another thread. Store the descriptor
+		 * only if the slot is empty and use the stored one otherwise.
+		 */
+		result = xa_cmpxchg(&segbmap->desc_array,
+				    fragment_index, NULL, desc,
+				    GFP_NOFS);
 		if (xa_is_err(result)) {
 			err = xa_err(result);
 			SSDFS_ERR("fail to store fragment descriptor: "
@@ -136,6 +143,10 @@ ssdfs_segbmap_get_fragment_desc(struct ssdfs_segment_bmap *segbmap,
 				  fragment_index, err);
 			ssdfs_seg_bmap_kfree(desc);
 			return ERR_PTR(err);
+		} else if (result != NULL) {
+			/* another thread has stored the descriptor */
+			ssdfs_seg_bmap_kfree(desc);
+			return result;
 		}
 
 		__ssdfs_sysfs_create_segbmap_frag_group(desc);
@@ -345,6 +356,52 @@ int ssdfs_segbmap_define_seg_id(struct ssdfs_segment_bmap *segbmap,
 }
 
 /*
+ * ssdfs_segbmap_wait_segment_creation() - wait the end of segment creation
+ * @si: segbmap's segment object
+ *
+ * The segbmap's segment object is stored into the array before
+ * its construction. This method waits the end of the construction
+ * that has been started by another thread.
+ *
+ * RETURN:
+ * [success] - segment object has been created.
+ * [failure] - error code:
+ *
+ * %-ERANGE     - segment object creation has failed or timed out.
+ */
+static
+int ssdfs_segbmap_wait_segment_creation(struct ssdfs_segment_info *si)
+{
+	wait_queue_head_t *wq = &si->object_queue;
+	int res;
+
+	res = wait_event_killable_timeout(*wq,
+					  is_ssdfs_segment_created(si),
+					  SSDFS_DEFAULT_TIMEOUT);
+	if (res < 0) {
+		WARN_ON(1);
+		return res;
+	} else if (res == 0) {
+		SSDFS_ERR("timeout on waiting segbmap segment "
+			  "creation: seg %llu\n",
+			  si->seg_id);
+		WARN_ON(1);
+		return -ERANGE;
+	}
+
+	switch (atomic_read(&si->obj_state)) {
+	case SSDFS_SEG_OBJECT_CREATED:
+		return 0;
+
+	default:
+		SSDFS_ERR("fail to create segbmap segment: "
+			  "seg %llu\n",
+			  si->seg_id);
+		return -ERANGE;
+	}
+}
+
+/*
  * ssdfs_segbmap_create_segment() - create one segbmap segment object on demand
  * @fsi: file system info object
  * @segbmap: pointer on segment bitmap object
@@ -371,11 +428,9 @@ int ssdfs_segbmap_create_segment(struct ssdfs_fs_info *fsi,
 	struct ssdfs_segment_info *si;
 	struct ssdfs_segment_info *object;
 	void *result;
-	wait_queue_head_t *wq;
 	u64 seg_id;
 	u16 log_pages;
 	u16 create_threads;
-	int res;
 	int err;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -392,9 +447,16 @@ int ssdfs_segbmap_create_segment(struct ssdfs_fs_info *fsi,
 		return -ERANGE;
 	}
 
-	/* fast path: the segment object already exists */
-	if (xa_load(&segbmap->segs[array_type], seg_index))
-		return 0;
+	/*
+	 * Fast path: the segment object already exists. But it can be
+	 * under construction by another thread yet. The object is stored
+	 * into the array before the construction starts (see below).
+	 * So, wait the end of the construction. Otherwise, the caller can
+	 * see the PEB containers that are not created yet.
+	 */
+	object = xa_load(&segbmap->segs[array_type], seg_index);
+	if (object)
+		return ssdfs_segbmap_wait_segment_creation(object);
 
 	err = ssdfs_segbmap_define_seg_id(segbmap, array_type,
 					  seg_index, &seg_id);
@@ -440,39 +502,7 @@ int ssdfs_segbmap_create_segment(struct ssdfs_fs_info *fsi,
 		 */
 		ssdfs_segment_free_object(si);
 
-		object = result;
-		wq = &object->object_queue;
-
-		res = wait_event_killable_timeout(*wq,
-				is_ssdfs_segment_created(object),
-				SSDFS_DEFAULT_TIMEOUT);
-		if (res < 0) {
-			err = res;
-			WARN_ON(1);
-			return err;
-		} else if (res > 1) {
-			/*
-			 * Condition changed before timeout
-			 */
-		} else {
-			/* timeout is elapsed */
-			err = -ERANGE;
-			SSDFS_ERR("timeout on waiting segbmap segment "
-				  "creation: seg %llu\n",
-				  seg_id);
-			WARN_ON(1);
-		}
-
-		switch (atomic_read(&object->obj_state)) {
-		case SSDFS_SEG_OBJECT_CREATED:
-			return 0;
-
-		default:
-			SSDFS_ERR("fail to create segbmap segment: "
-				  "seg %llu\n",
-				  seg_id);
-			return -ERANGE;
-		}
+		return ssdfs_segbmap_wait_segment_creation(result);
 	}
 
 	err = ssdfs_segment_create_object(fsi, seg_id,
@@ -4957,7 +4987,16 @@ check_presence_valid_fragments:
 		return err;
 	} else if (err == -EAGAIN) {
 		if (checked_size == 0) {
-			SSDFS_DBG("no valid fragments yet\n");
+			/*
+			 * The caller needs to know the fragment
+			 * under initialization. Otherwise, it waits
+			 * the end of initialization of another fragment
+			 * and the init of this one is never requested.
+			 */
+			*found_fragment = checking_fragment;
+			SSDFS_DBG("no valid fragments yet: "
+				  "fragment %u is under initialization\n",
+				  checking_fragment);
 			return err;
 		} else
 			err = 0;
@@ -4989,21 +5028,28 @@ check_presence_valid_fragments:
 		size = min_t(u16, requested_size, checked_size);
 
 		if (size == 0) {
-			SSDFS_DBG("no valid fragments yet\n");
+			*found_fragment = first_fragment;
+			SSDFS_DBG("no valid fragments yet: "
+				  "fragment %u is under initialization\n",
+				  first_fragment);
 			return -EAGAIN;
 		}
 
 		found = find_first_bit(addr, size);
 
-		found += first_fragment;
-		BUG_ON(found >= U16_MAX);
-		*found_fragment = found;
+		/*
+		 * If the bit is not found, then found == size.
+		 * And found + first_fragment is the index of the first
+		 * fragment under initialization (if size < requested_size).
+		 */
+		*found_fragment = first_fragment + found;
+		BUG_ON(*found_fragment >= U16_MAX);
 
 		if (found >= size) {
 			if (size < requested_size) {
 #ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("Wait init of fragment %lu\n",
-					  found);
+				SSDFS_DBG("Wait init of fragment %d\n",
+					  *found_fragment);
 #endif /* CONFIG_SSDFS_DEBUG */
 				return -EAGAIN;
 			} else {

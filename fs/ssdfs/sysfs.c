@@ -135,44 +135,11 @@ static ssize_t ssdfs_peb_free_pages_show(struct ssdfs_peb_attr *attr,
 	return snprintf(buf, PAGE_SIZE, "%d\n", free_pages);
 }
 
-/******************************************************************************
- * BEGIN                     adopted from procfs code                   BEGIN *
- ******************************************************************************/
-
-/*
- * The task state array is a strange "bitmap" of
- * reasons to sleep. Thus "running" is zero, and
- * you can test for combinations of others with
- * simple bit tests.
- */
-static const char * const task_state_array[] = {
-	"R (running)",		/*   0 */
-	"S (sleeping)",		/*   1 */
-	"D (disk sleep)",	/*   2 */
-	"T (stopped)",		/*   4 */
-	"t (tracing stop)",	/*   8 */
-	"X (dead)",		/*  16 */
-	"Z (zombie)",		/*  32 */
-	"P (parked)",		/*  64 */
-};
-
-static inline const char *get_task_state(struct task_struct *tsk)
-{
-	unsigned int state = (tsk->__state | tsk->exit_state) & TASK_REPORT;
-
-	BUILD_BUG_ON(1 + ilog2(TASK_REPORT) != ARRAY_SIZE(task_state_array)-1);
-
-	return task_state_array[fls(state)];
-}
-
-/******************************************************************************
- * END                      adopted from procfs code                      END *
- ******************************************************************************/
-
 static const char * const thread_type_array[] = {
 	"READ thread",		/* SSDFS_PEB_READ_THREAD */
 	"FLUSH thread",		/* SSDFS_PEB_FLUSH_THREAD */
 	"GC thread",		/* SSDFS_PEB_GC_THREAD */
+	"FSCK thread",		/* SSDFS_PEB_FSCK_THREAD */
 };
 
 static ssize_t ssdfs_peb_threads_info_show(struct ssdfs_peb_attr *attr,
@@ -180,8 +147,7 @@ static ssize_t ssdfs_peb_threads_info_show(struct ssdfs_peb_attr *attr,
 					   char *buf)
 {
 	int count = 0;
-	pid_t pid;
-	const char *state = NULL;
+	struct ssdfs_peb_thread *thread;
 	const char *type = NULL;
 	int thread_state;
 	int unfinished_reqs;
@@ -198,10 +164,9 @@ static ssize_t ssdfs_peb_threads_info_show(struct ssdfs_peb_attr *attr,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	for (i = 0; i < SSDFS_PEB_THREAD_TYPE_MAX; i++) {
-		if (!pebc->thread[i].task)
+		thread = &pebc->thread[i];
+		if (!ssdfs_peb_thread_is_started(pebc, i))
 			continue;
-		pid = task_pid_nr(pebc->thread[i].task);
-		state = get_task_state(pebc->thread[i].task);
 		type = thread_type_array[i];
 		thread_state = pebc->thread_state[i].state;
 #ifdef CONFIG_SSDFS_DEBUG
@@ -211,10 +176,11 @@ static ssize_t ssdfs_peb_threads_info_show(struct ssdfs_peb_attr *attr,
 #endif /* CONFIG_SSDFS_DEBUG */
 		thread_err = pebc->thread_state[i].err;
 		count += snprintf(buf + count, PAGE_SIZE - count,
-				  "%s: pid %d, state %s, "
+				  "%s: work pending %d, sleep_state %#x, "
 				  "thread_state %#x, unfinished_reqs %d, "
 				  "thread_err %d\n",
-				  type, pid, state,
+				  type, delayed_work_pending(&thread->dwork),
+				  thread->sleep_state,
 				  thread_state, unfinished_reqs,
 				  thread_err);
 #ifdef CONFIG_SSDFS_DEBUG

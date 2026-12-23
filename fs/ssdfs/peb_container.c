@@ -194,17 +194,36 @@ enum {
 	SSDFS_SRC_AND_DST_PEB
 };
 
+/*
+ * struct ssdfs_peb_thread_descriptor - PEB thread's descriptor
+ * @func: function that executes one step of thread's logic
+ * @fmt: thread's name format
+ */
+struct ssdfs_peb_thread_descriptor {
+	void (*func)(struct ssdfs_peb_container *pebc);
+	const char *fmt;
+};
+
 static
-struct ssdfs_thread_descriptor thread_desc[SSDFS_PEB_THREAD_TYPE_MAX] = {
-	{.threadfn = ssdfs_peb_read_thread_func,
-	 .fmt = "ssdfs-r%llu-%u",},
-	{.threadfn = ssdfs_peb_flush_thread_func,
-	 .fmt = "ssdfs-f%llu-%u",},
-	{.threadfn = ssdfs_peb_gc_thread_func,
-	 .fmt = "ssdfs-gc%llu-%u",},
+struct ssdfs_peb_thread_descriptor thread_desc[SSDFS_PEB_THREAD_TYPE_MAX] = {
+	[SSDFS_PEB_READ_THREAD] = {
+		.func = ssdfs_peb_read_thread_func,
+		.fmt = "ssdfs-r%llu-%u",
+	},
+	[SSDFS_PEB_FLUSH_THREAD] = {
+		.func = ssdfs_peb_flush_thread_func,
+		.fmt = "ssdfs-f%llu-%u",
+	},
+	[SSDFS_PEB_GC_THREAD] = {
+		/* GC logic is executed by global GC threads */
+		.func = NULL,
+		.fmt = "ssdfs-gc%llu-%u",
+	},
 #ifdef CONFIG_SSDFS_ONLINE_FSCK
-	{.threadfn = ssdfs_peb_fsck_thread_func,
-	 .fmt = "ssdfs-fsck%llu-%u",},
+	[SSDFS_PEB_FSCK_THREAD] = {
+		.func = ssdfs_peb_fsck_thread_func,
+		.fmt = "ssdfs-fsck%llu-%u",
+	},
 #endif /* CONFIG_SSDFS_ONLINE_FSCK */
 };
 
@@ -278,6 +297,194 @@ void ssdfs_peb_mark_request_block_uptodate(struct ssdfs_peb_container *pebc,
 }
 
 /*
+ * ssdfs_peb_thread_wq() - select workqueue for PEB's thread
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ */
+static inline
+struct workqueue_struct *ssdfs_peb_thread_wq(struct ssdfs_peb_container *pebc,
+					     int type)
+{
+	struct ssdfs_fs_info *fsi = pebc->parent_si->fsi;
+
+	if (pebc->peb_type == SSDFS_MAPTBL_MAPTBL_PEB_TYPE)
+		return fsi->peb_wq[SSDFS_PEB_MAPTBL_WQ];
+
+	switch (type) {
+	case SSDFS_PEB_FLUSH_THREAD:
+		if (is_ssdfs_peb_containing_user_data(pebc))
+			return fsi->peb_wq[SSDFS_PEB_USER_DATA_FLUSH_WQ];
+		else
+			return fsi->peb_wq[SSDFS_PEB_METADATA_FLUSH_WQ];
+
+	default:
+		/* do nothing */
+		break;
+	}
+
+	return fsi->peb_wq[SSDFS_PEB_READ_WQ];
+}
+
+/*
+ * ssdfs_peb_thread_wake_function() - wake up PEB's thread
+ *
+ * The function is called by wake up of a wait queue. It queues the
+ * work item of the thread. The wake up that is made by the thread
+ * itself is ignored because the thread checks the wake up condition
+ * before going to sleep.
+ */
+static
+int ssdfs_peb_thread_wake_function(struct wait_queue_entry *wq_entry,
+				   unsigned int mode, int sync, void *key)
+{
+	struct ssdfs_peb_thread *thread = wq_entry->private;
+
+	if (current_work() == &thread->dwork.work)
+		return 0;
+
+	mod_delayed_work(thread->wq, &thread->dwork, 0);
+	return 0;
+}
+
+/*
+ * ssdfs_peb_thread_work_func() - execute step of PEB thread's logic
+ * @work: work item
+ */
+static
+void ssdfs_peb_thread_work_func(struct work_struct *work)
+{
+	struct ssdfs_peb_thread *thread;
+	struct ssdfs_peb_container *pebc;
+
+	thread = container_of(to_delayed_work(work),
+			      struct ssdfs_peb_thread, dwork);
+	pebc = thread->pebc;
+
+	if (test_bit(SSDFS_PEB_THREAD_FINISHED_BIT, &thread->flags))
+		return;
+
+	set_worker_desc(thread_desc[thread->type].fmt,
+			pebc->parent_si->seg_id, pebc->peb_index);
+
+	thread_desc[thread->type].func(pebc);
+}
+
+/*
+ * ssdfs_peb_thread_should_stop() - check that thread should stop
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ */
+bool ssdfs_peb_thread_should_stop(struct ssdfs_peb_container *pebc, int type)
+{
+	return test_bit(SSDFS_PEB_THREAD_STOP_BIT, &pebc->thread[type].flags);
+}
+
+/*
+ * ssdfs_peb_thread_is_started() - check that thread has been started
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ */
+bool ssdfs_peb_thread_is_started(struct ssdfs_peb_container *pebc, int type)
+{
+	return test_bit(SSDFS_PEB_THREAD_STARTED_BIT,
+			&pebc->thread[type].flags);
+}
+
+/*
+ * ssdfs_peb_thread_set_state() - set thread's state
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ * @state: thread's state
+ * @ext_wq: external wait queue (optional)
+ *
+ * This method sets the thread's state and binds the thread
+ * with @ext_wq. The thread is unbound from the previous
+ * external wait queue, if any. NULL @ext_wq means that
+ * the thread is not bound with any external wait queue.
+ */
+static
+void ssdfs_peb_thread_set_state(struct ssdfs_peb_container *pebc,
+				int type, int state,
+				wait_queue_head_t *ext_wq)
+{
+	struct ssdfs_peb_thread *thread = &pebc->thread[type];
+
+	thread->sleep_state = state;
+
+	if (thread->ext_wq != ext_wq) {
+		if (thread->ext_wq)
+			remove_wait_queue(thread->ext_wq, &thread->ext_wait);
+
+		thread->ext_wq = ext_wq;
+
+		if (thread->ext_wq)
+			add_wait_queue(thread->ext_wq, &thread->ext_wait);
+	}
+}
+
+/*
+ * ssdfs_peb_thread_prepare_sleep() - prepare thread to sleep
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ * @sleep_state: sleep state
+ * @ext_wq: external wait queue (optional)
+ *
+ * The thread has to check the wake up condition after this call
+ * and it can finish the step of logic if the condition is false.
+ * The thread will be woken up by the segment's wait queue of
+ * the thread's type, by @ext_wq or by timeout.
+ */
+void ssdfs_peb_thread_prepare_sleep(struct ssdfs_peb_container *pebc,
+				    int type, int sleep_state,
+				    wait_queue_head_t *ext_wq)
+{
+	ssdfs_peb_thread_set_state(pebc, type, sleep_state, ext_wq);
+}
+
+/*
+ * ssdfs_peb_thread_awake() - the thread continues execution
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ */
+void ssdfs_peb_thread_awake(struct ssdfs_peb_container *pebc, int type)
+{
+	ssdfs_peb_thread_set_state(pebc, type,
+				   SSDFS_PEB_THREAD_RUNNING, NULL);
+}
+
+/*
+ * ssdfs_peb_thread_schedule_timeout() - wake up the thread by timeout
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ * @timeout: timeout in jiffies
+ */
+void ssdfs_peb_thread_schedule_timeout(struct ssdfs_peb_container *pebc,
+					int type, unsigned long timeout)
+{
+	struct ssdfs_peb_thread *thread = &pebc->thread[type];
+
+	/* pending work item will be executed earlier anyway */
+	queue_delayed_work(thread->wq, &thread->dwork, timeout);
+}
+
+/*
+ * ssdfs_peb_thread_finish() - thread finishes its activity
+ * @pebc: pointer on PEB container
+ * @type: thread type
+ * @err: thread's execution result
+ */
+void ssdfs_peb_thread_finish(struct ssdfs_peb_container *pebc,
+			     int type, int err)
+{
+	struct ssdfs_peb_thread *thread = &pebc->thread[type];
+
+	ssdfs_peb_thread_awake(pebc, type);
+	thread->err = err;
+	set_bit(SSDFS_PEB_THREAD_FINISHED_BIT, &thread->flags);
+	complete_all(&thread->full_stop);
+}
+
+/*
  * ssdfs_peb_start_thread() - start PEB's thread
  * @pebc: pointer on PEB container
  * @type: thread type
@@ -289,22 +496,21 @@ void ssdfs_peb_mark_request_block_uptodate(struct ssdfs_peb_container *pebc,
  * [failure] - error code:
  *
  * %-EINVAL     - invalid input.
+ * %-ERANGE     - internal error.
  */
 static
 int ssdfs_peb_start_thread(struct ssdfs_peb_container *pebc, int type)
 {
 	struct ssdfs_segment_info *si;
-	ssdfs_threadfn threadfn;
-	const char *fmt;
-	int err;
+	struct ssdfs_peb_thread *thread;
 
-#ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(!pebc || !pebc->parent_si);
-
-	if (type >= SSDFS_PEB_THREAD_TYPE_MAX) {
+	if (type >= SSDFS_PEB_THREAD_TYPE_MAX || !thread_desc[type].func) {
 		SSDFS_ERR("invalid thread type %d\n", type);
 		return -EINVAL;
 	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebc || !pebc->parent_si);
 
 	SSDFS_DBG("seg_id %llu, peb_index %u, thread_type %d\n",
 		  pebc->parent_si->seg_id,
@@ -313,39 +519,42 @@ int ssdfs_peb_start_thread(struct ssdfs_peb_container *pebc, int type)
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	si = pebc->parent_si;
-	threadfn = thread_desc[type].threadfn;
-	fmt = thread_desc[type].fmt;
+	thread = &pebc->thread[type];
 
-	pebc->thread[type].task = kthread_create(threadfn, pebc, fmt,
-						 pebc->parent_si->seg_id,
-						 pebc->peb_index);
-	if (IS_ERR_OR_NULL(pebc->thread[type].task)) {
-		err = PTR_ERR(pebc->thread[type].task);
-		pebc->thread[type].task = NULL;
-
-		if (err == -EINTR) {
-			/*
-			 * Ignore this error.
-			 */
-		} else {
-			if (err == 0)
-				err = -ERANGE;
-			SSDFS_ERR("fail to start thread: "
-				  "seg_id %llu, peb_index %u, thread_type %d\n",
-				  pebc->parent_si->seg_id,
-				  pebc->peb_index, type);
-		}
-
-		return err;
+	if (test_bit(SSDFS_PEB_THREAD_STARTED_BIT, &thread->flags)) {
+		SSDFS_ERR("thread has been started already: "
+			  "seg_id %llu, peb_index %u, thread_type %d\n",
+			  si->seg_id, pebc->peb_index, type);
+		return -ERANGE;
 	}
 
-	init_waitqueue_entry(&pebc->thread[type].wait,
-				pebc->thread[type].task);
-	add_wait_queue(&si->wait_queue[type],
-			&pebc->thread[type].wait);
-	init_completion(&pebc->thread[type].full_stop);
+	thread->wq = ssdfs_peb_thread_wq(pebc, type);
+	if (!thread->wq) {
+		SSDFS_ERR("workqueue is absent: "
+			  "seg_id %llu, peb_index %u, thread_type %d\n",
+			  si->seg_id, pebc->peb_index, type);
+		return -ERANGE;
+	}
 
-	wake_up_process(pebc->thread[type].task);
+	thread->pebc = pebc;
+	thread->type = type;
+	thread->flags = 0;
+	thread->sleep_state = SSDFS_PEB_THREAD_INIT;
+	thread->timeout = 0;
+	thread->err = 0;
+	thread->ext_wq = NULL;
+	INIT_DELAYED_WORK(&thread->dwork, ssdfs_peb_thread_work_func);
+	init_waitqueue_func_entry(&thread->wait,
+				  ssdfs_peb_thread_wake_function);
+	thread->wait.private = thread;
+	init_waitqueue_func_entry(&thread->ext_wait,
+				  ssdfs_peb_thread_wake_function);
+	thread->ext_wait.private = thread;
+	init_completion(&thread->full_stop);
+
+	set_bit(SSDFS_PEB_THREAD_STARTED_BIT, &thread->flags);
+	add_wait_queue(&si->wait_queue[type], &thread->wait);
+	queue_delayed_work(thread->wq, &thread->dwork, 0);
 
 	return 0;
 }
@@ -366,30 +575,40 @@ int ssdfs_peb_start_thread(struct ssdfs_peb_container *pebc, int type)
 static
 int ssdfs_peb_stop_thread(struct ssdfs_peb_container *pebc, int type)
 {
+	struct ssdfs_peb_thread *thread;
 	int err;
-
-#ifdef CONFIG_SSDFS_DEBUG
-	BUG_ON(!pebc || !pebc->parent_si);
 
 	if (type >= SSDFS_PEB_THREAD_TYPE_MAX) {
 		SSDFS_ERR("invalid thread type %d\n", type);
 		return -EINVAL;
 	}
 
-	SSDFS_DBG("type %#x, task %p\n",
-		  type, pebc->thread[type].task);
+	thread = &pebc->thread[type];
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!pebc || !pebc->parent_si);
+
+	SSDFS_DBG("type %#x, flags %#lx\n",
+		  type, thread->flags);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	if (!pebc->thread[type].task)
+	if (!test_bit(SSDFS_PEB_THREAD_STARTED_BIT, &thread->flags))
 		return 0;
 
-	wake_up_all(&pebc->parent_si->wait_queue[type]);
+	set_bit(SSDFS_PEB_THREAD_STOP_BIT, &thread->flags);
+	mod_delayed_work(thread->wq, &thread->dwork, 0);
 
-	err = kthread_stop(pebc->thread[type].task);
+	wait_for_completion(&thread->full_stop);
+
+	remove_wait_queue(&pebc->parent_si->wait_queue[type], &thread->wait);
+	disable_delayed_work_sync(&thread->dwork);
+
+	clear_bit(SSDFS_PEB_THREAD_STARTED_BIT, &thread->flags);
+
+	err = thread->err;
 	if (err == -EINTR) {
 		/*
 		 * Ignore this error.
-		 * The wake_up_process() was never called.
 		 */
 		return 0;
 	} else if (err == -EROFS) {
@@ -406,17 +625,6 @@ int ssdfs_peb_stop_thread(struct ssdfs_peb_container *pebc, int type)
 			   pebc->peb_index,
 			   pebc->peb_type,
 			   type, err);
-		return err;
-	}
-
-	finish_wait(&pebc->parent_si->wait_queue[type],
-			&pebc->thread[type].wait);
-
-	pebc->thread[type].task = NULL;
-
-	err = SSDFS_WAIT_COMPLETION(&pebc->thread[type].full_stop);
-	if (unlikely(err)) {
-		SSDFS_ERR("stop thread fails: err %d\n", err);
 		return err;
 	}
 
@@ -6219,7 +6427,7 @@ int ssdfs_peb_join_create_requests_queue(struct ssdfs_peb_container *pebc,
 		return -EINVAL;
 	}
 
-	if (pebc->thread[SSDFS_PEB_FLUSH_THREAD].task == NULL) {
+	if (!ssdfs_peb_thread_is_started(pebc, SSDFS_PEB_FLUSH_THREAD)) {
 		SSDFS_ERR("PEB hasn't flush thread: "
 			  "seg %llu, peb_index %u\n",
 			  pebc->parent_si->seg_id, pebc->peb_index);

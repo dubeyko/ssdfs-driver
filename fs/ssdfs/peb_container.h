@@ -103,6 +103,8 @@ struct ssdfs_thread_call_stack {
  * @has_extent_been_invalidated: has been extent invalidated?
  * @has_migration_check_requested: has migration check been requested?
  * @syncfs_cno: syncfs or fsync event checkpoint
+ * @is_maptbl_user: is thread registered as mapping table's user?
+ * @is_segbmap_user: is thread registered as segment bitmap's user?
  * @err: current error
  */
 struct ssdfs_thread_state {
@@ -113,12 +115,79 @@ struct ssdfs_thread_state {
 	bool has_extent_been_invalidated;
 	bool has_migration_check_requested;
 	u64 syncfs_cno;
+	bool is_maptbl_user;
+	bool is_segbmap_user;
 	int err;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	struct ssdfs_thread_call_stack call_stack;
 	int unfinished_reqs;
 #endif /* CONFIG_SSDFS_DEBUG */
+};
+
+/*
+ * PEB container's threads are not kernel threads but work items
+ * of per-volume workqueues. Every work item executes one step of
+ * the thread's logic till the point where the thread needs to sleep.
+ * The work item is queued again by wake up of the thread's wait queue,
+ * by timeout or by stop request. A worker of workqueue is busy
+ * only during execution of the work item. As a result, the number
+ * of kernel threads doesn't depend on number of PEB containers in memory.
+ */
+
+/* Sleep states of PEB container's thread */
+enum {
+	SSDFS_PEB_THREAD_INIT,
+	SSDFS_PEB_THREAD_RUNNING,
+	SSDFS_PEB_THREAD_SLEEPING,
+	SSDFS_PEB_THREAD_SLEEP_MOUNT,
+	SSDFS_PEB_THREAD_SLEEP_CUR_SEG,
+	SSDFS_PEB_THREAD_SLEEP_UPDATES,
+	SSDFS_PEB_THREAD_SLEEP_INVALIDATIONS,
+	SSDFS_PEB_THREAD_SLEEP_IO_LOAD,
+	SSDFS_PEB_THREAD_SLEEP_IDLE,
+	SSDFS_PEB_THREAD_FAILED,
+	SSDFS_PEB_THREAD_SLEEP_STATE_MAX
+};
+
+/* Flags of PEB container's thread */
+enum {
+	SSDFS_PEB_THREAD_STARTED_BIT,
+	SSDFS_PEB_THREAD_STOP_BIT,
+	SSDFS_PEB_THREAD_FINISHED_BIT,
+};
+
+/*
+ * struct ssdfs_peb_thread - PEB container's thread
+ * @type: thread type
+ * @flags: thread's flags
+ * @sleep_state: thread's sleep state
+ * @timeout: current timeout of the thread
+ * @pebc: pointer on PEB container
+ * @dwork: work item of the thread
+ * @wq: workqueue of the thread
+ * @wait: entry in segment's wait queue of the thread's type
+ * @ext_wait: entry in external wait queue during sleep
+ * @ext_wq: external wait queue
+ * @err: thread's execution result
+ * @full_stop: ending of thread's activity
+ */
+struct ssdfs_peb_thread {
+	int type;
+	unsigned long flags;
+	int sleep_state;
+	u64 timeout;
+
+	struct ssdfs_peb_container *pebc;
+
+	struct delayed_work dwork;
+	struct workqueue_struct *wq;
+	struct wait_queue_entry wait;
+	struct wait_queue_entry ext_wait;
+	wait_queue_head_t *ext_wq;
+
+	int err;
+	struct completion full_stop;
 };
 
 /*
@@ -135,6 +204,8 @@ struct ssdfs_thread_state {
  * @crq_ptr_lock: lock of pointer on create requests queue
  * @create_rq: pointer on shared new page requests queue
  * @fsck_rq: online FSCK requests queue
+ * @fsck_io_stats: I/O load estimation of FSCK thread
+ * @fsck_wakeup_time: time of FSCK thread's wake up (jiffies)
  * @parent_si: pointer on parent segment object
  * @migration_lock: migration lock
  * @migration_state: PEB migration state
@@ -161,7 +232,7 @@ struct ssdfs_peb_container {
 
 	/* PEB container's threads */
 	struct ssdfs_thread_state thread_state[SSDFS_PEB_THREAD_TYPE_MAX];
-	struct ssdfs_thread_info thread[SSDFS_PEB_THREAD_TYPE_MAX];
+	struct ssdfs_peb_thread thread[SSDFS_PEB_THREAD_TYPE_MAX];
 
 	/* Read requests queue */
 	struct ssdfs_requests_queue read_rq;
@@ -180,6 +251,8 @@ struct ssdfs_peb_container {
 	/* Online FSCK requests queue */
 #ifdef CONFIG_SSDFS_ONLINE_FSCK
 	struct ssdfs_requests_queue fsck_rq;
+	struct ssdfs_io_load_stats fsck_io_stats;
+	unsigned long fsck_wakeup_time;
 #endif /* CONFIG_SSDFS_ONLINE_FSCK */
 
 	/* Parent segment */
@@ -652,9 +725,22 @@ int ssdfs_peb_container_change_state(struct ssdfs_peb_container *pebc);
  * PEB container's private API
  */
 int ssdfs_peb_gc_thread_func(void *data);
-int ssdfs_peb_read_thread_func(void *data);
-int ssdfs_peb_flush_thread_func(void *data);
-int ssdfs_peb_fsck_thread_func(void *data);
+void ssdfs_peb_read_thread_func(struct ssdfs_peb_container *pebc);
+void ssdfs_peb_flush_thread_func(struct ssdfs_peb_container *pebc);
+void ssdfs_peb_fsck_thread_func(struct ssdfs_peb_container *pebc);
+
+bool ssdfs_peb_thread_should_stop(struct ssdfs_peb_container *pebc,
+				  int type);
+bool ssdfs_peb_thread_is_started(struct ssdfs_peb_container *pebc,
+				 int type);
+void ssdfs_peb_thread_prepare_sleep(struct ssdfs_peb_container *pebc,
+				    int type, int sleep_state,
+				    wait_queue_head_t *ext_wq);
+void ssdfs_peb_thread_awake(struct ssdfs_peb_container *pebc, int type);
+void ssdfs_peb_thread_schedule_timeout(struct ssdfs_peb_container *pebc,
+					int type, unsigned long timeout);
+void ssdfs_peb_thread_finish(struct ssdfs_peb_container *pebc,
+			     int type, int err);
 
 u16 ssdfs_peb_estimate_reserved_metapages(u32 page_size, u32 pages_per_peb,
 					  u16 log_pages, u32 pebs_per_seg,

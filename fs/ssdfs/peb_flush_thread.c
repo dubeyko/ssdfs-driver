@@ -17359,7 +17359,8 @@ int ssdfs_peb_commit_log(struct ssdfs_peb_info *pebi,
 			  have_flush_requests(pebi->pebc),
 			  is_ssdfs_segment_blk_bmap_dirty(&si->blk_bmap,
 						pebi->pebc->peb_index),
-			  kthread_should_stop());
+			  ssdfs_peb_thread_should_stop(pebi->pebc,
+						SSDFS_PEB_FLUSH_THREAD));
 		SSDFS_WARN("peb %llu current log has been commited\n",
 			   pebi->peb_id);
 		return 0;
@@ -18076,8 +18077,15 @@ void __ssdfs_finish_request(struct ssdfs_peb_container *pebc,
 
 		complete(&req->result.wait);
 		wake_up_all(&req->private.wait_queue);
-		wake_up_all(wait);
 		ssdfs_put_request(req);
+		/*
+		 * The owner of request can wait the moment
+		 * when the request is not referenced anymore.
+		 * So, wake up the waiters after dropping
+		 * the reference. The request cannot be accessed
+		 * after this point because the owner can free it.
+		 */
+		wake_up_all(wait);
 		break;
 
 	default:
@@ -19421,23 +19429,26 @@ void ssdfs_failed_flush_thread_reject_requests(struct ssdfs_peb_container *pebc)
 	}
 }
 
+#define FLUSH_THREAD_SHOULD_STOP(pebc) \
+	(ssdfs_peb_thread_should_stop(pebc, SSDFS_PEB_FLUSH_THREAD))
+#define FLUSH_THREAD_MOUNT_WAIT_TIMEOUT	(msecs_to_jiffies(100))
 #define FLUSH_THREAD_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || have_flush_requests(pebc))
+	(FLUSH_THREAD_SHOULD_STOP(pebc) || have_flush_requests(pebc))
 #define FLUSH_FAILED_THREAD_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || \
+	(FLUSH_THREAD_SHOULD_STOP(pebc) || \
 	 ssdfs_failed_flush_thread_has_requests(pebc))
 #define FLUSH_THREAD_CUR_SEG_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || have_flush_requests(pebc) || \
+	(FLUSH_THREAD_SHOULD_STOP(pebc) || have_flush_requests(pebc) || \
 	 is_unmount_in_progress(pebc->parent_si->fsi) || \
 	 atomic_read(&pebc->parent_si->obj_state) != SSDFS_CURRENT_SEG_OBJECT || \
 	 should_wake_up_for_fs_state(pebc))
 #define FLUSH_THREAD_UPDATE_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || have_flush_requests(pebc) || \
+	(FLUSH_THREAD_SHOULD_STOP(pebc) || have_flush_requests(pebc) || \
 	 is_unmount_in_progress(pebc->parent_si->fsi) || \
 	 no_more_updated_pages(pebc) || \
 	 should_wake_up_for_fs_state(pebc))
 #define FLUSH_THREAD_INVALIDATE_WAKE_CONDITION(pebc) \
-	(kthread_should_stop() || have_flush_requests(pebc) || \
+	(FLUSH_THREAD_SHOULD_STOP(pebc) || have_flush_requests(pebc) || \
 	 should_wake_up_for_fs_state(pebc))
 
 static inline
@@ -19611,7 +19622,7 @@ int ssdfs_process_error_state(struct ssdfs_peb_container *pebc,
 
 	thread_state->state = SSDFS_FLUSH_THREAD_MUST_STOP_NOW;
 
-	if (kthread_should_stop()) {
+	if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 		err = 0;
 	} else {
 		/* failed thread goes to sleep */
@@ -19991,7 +20002,7 @@ int ssdfs_process_read_only_state(struct ssdfs_peb_container *pebc)
 			}
 		}
 
-		if (kthread_should_stop()) {
+		if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 			err = 0;
 			thread_state->err = err;
 			thread_state->state =
@@ -20246,7 +20257,7 @@ int ssdfs_process_need_create_log_state(struct ssdfs_peb_container *pebc)
 		}
 	}
 
-	if (kthread_should_stop()) {
+	if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 		if (have_flush_requests(pebc)) {
 			SSDFS_WARN("discovered unprocessed requests: "
 				   "seg %llu, peb_index %u\n",
@@ -20595,7 +20606,7 @@ int ssdfs_process_need_create_log_state(struct ssdfs_peb_container *pebc)
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
 	if (err == -EAGAIN) {
-		if (kthread_should_stop()) {
+		if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 			err = -EFAULT;
 			goto fail_create_log;
 		} else {
@@ -20691,7 +20702,7 @@ int ssdfs_process_check_stop_state(struct ssdfs_peb_container *pebc)
 		}
 	}
 
-	if (kthread_should_stop()) {
+	if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 		if (have_flush_requests(pebc)) {
 			state = ssdfs_peb_get_current_log_state(pebc);
 			if (state <= SSDFS_LOG_UNKNOWN ||
@@ -21388,7 +21399,7 @@ int __ssdfs_restart_create_processing(struct ssdfs_peb_container *pebc)
 	SSDFS_DBG("is_current_seg %#x, has_dirty_pages %#x, "
 		  "need_commit_log %#x, kthread_should_stop %#x\n",
 		  is_current_seg, has_dirty_pages,
-		  need_commit_log, kthread_should_stop());
+		  need_commit_log, FLUSH_THREAD_SHOULD_STOP(pebc));
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	if (need_commit_log) {
@@ -25090,27 +25101,26 @@ int should_be_thread_metadata_structure_user(struct ssdfs_peb_container *pebc,
 
 /*
  * ssdfs_peb_flush_thread_func() - main fuction of flush thread
- * @data: pointer on data object
+ * @pebc: pointer on PEB container
  *
- * This function is main fuction of flush thread.
- *
- * RETURN:
- * [success]
- * [failure] - error code:
- *
- * %-EINVAL     - invalid input.
+ * This function executes one step of flush thread's logic.
+ * The step ends when the thread needs to sleep. The thread
+ * is woken up by the segment's flush wait queue, by the wait
+ * queue of pending requests or by timeout. The state of
+ * the thread is kept in the thread state of PEB container.
  */
-int ssdfs_peb_flush_thread_func(void *data)
+void ssdfs_peb_flush_thread_func(struct ssdfs_peb_container *pebc)
 {
-	struct ssdfs_peb_container *pebc = data;
 	struct ssdfs_fs_info *fsi;
 	wait_queue_head_t *wait_queue;
+	struct ssdfs_peb_thread *thread;
 	struct ssdfs_thread_state *thread_state = NULL;
 	struct ssdfs_peb_info *pebi = NULL;
+	int type = SSDFS_PEB_FLUSH_THREAD;
 	bool has_dirty_folios = false;
 	bool has_flush_requests = false;
-	bool is_maptbl_user = false;
-	bool is_segbmap_user = false;
+	bool can_continue;
+	unsigned long timeout;
 #ifdef CONFIG_SSDFS_DEBUG
 	u64 reserved_new_user_data_pages;
 	u64 updated_user_data_pages;
@@ -25131,21 +25141,56 @@ int ssdfs_peb_flush_thread_func(void *data)
 	fsi = pebc->parent_si->fsi;
 
 	wait_queue = &pebc->parent_si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
+	thread = &pebc->thread[SSDFS_PEB_FLUSH_THREAD];
 	thread_state = &pebc->thread_state[SSDFS_PEB_FLUSH_THREAD];
-	thread_state->state = SSDFS_FLUSH_THREAD_NEED_CREATE_LOG;
-	thread_state->err = 0;
 
-	ssdfs_register_mapping_table_user(pebc, &is_maptbl_user);
-	ssdfs_register_segbmap_user(pebc, &is_segbmap_user);
+	switch (thread->sleep_state) {
+	case SSDFS_PEB_THREAD_INIT:
+		thread_state->state = SSDFS_FLUSH_THREAD_NEED_CREATE_LOG;
+		thread_state->err = 0;
+		thread_state->is_maptbl_user = false;
+		thread_state->is_segbmap_user = false;
+
+		ssdfs_register_mapping_table_user(pebc,
+						&thread_state->is_maptbl_user);
+		ssdfs_register_segbmap_user(pebc,
+					&thread_state->is_segbmap_user);
+
+		ssdfs_peb_thread_awake(pebc, type);
+		break;
+
+	case SSDFS_PEB_THREAD_RUNNING:
+		/* continue logic */
+		break;
+
+	default:
+		goto try_to_sleep;
+	}
 
 repeat:
 	switch (atomic_read(&fsi->global_fs_state)) {
 	case SSDFS_UNKNOWN_GLOBAL_FS_STATE:
-		err = ssdfs_wait_mount_end(fsi);
-		if (unlikely(err)) {
-			SSDFS_ERR("mount failed\n");
-			goto sleep_failed_flush_thread;
+		if (!completion_done(&fsi->mount_end) &&
+		    !FLUSH_THREAD_SHOULD_STOP(pebc)) {
+			/*
+			 * Don't block the worker till the mount end.
+			 * The mount operation can take a long time
+			 * on a slow storage device and a big volume.
+			 * So, the duration of mount operation is not
+			 * considered as the mount failure: the thread
+			 * keeps checking the end of mount by timeout.
+			 */
+			ssdfs_peb_thread_prepare_sleep(pebc, type,
+						SSDFS_PEB_THREAD_SLEEP_MOUNT,
+						NULL);
+			goto try_to_sleep;
 		}
+
+		/*
+		 * The mount logic completes fsi->mount_end in the case
+		 * of success and failure. Otherwise, the thread has
+		 * to stop. Anyway, there is nothing to wait here.
+		 */
 		break;
 
 	default:
@@ -25154,28 +25199,28 @@ repeat:
 	}
 
 	if (thread_state->err && thread_state->err != -EROFS) {
-		if (is_maptbl_user) {
+		if (thread_state->is_maptbl_user) {
 			ssdfs_unregister_mapping_table_user(pebc,
-							    &is_maptbl_user);
+							    &thread_state->is_maptbl_user);
 		}
-		if (is_segbmap_user) {
+		if (thread_state->is_segbmap_user) {
 			ssdfs_unregister_segbmap_user(pebc,
-						      &is_segbmap_user);
+						      &thread_state->is_segbmap_user);
 		}
 		thread_state->state = SSDFS_FLUSH_THREAD_ERROR;
 	} else if (thread_state->err == -EROFS) {
-		if (is_maptbl_user) {
+		if (thread_state->is_maptbl_user) {
 			ssdfs_unregister_mapping_table_user(pebc,
-							    &is_maptbl_user);
+							    &thread_state->is_maptbl_user);
 		}
-		if (is_segbmap_user) {
+		if (thread_state->is_segbmap_user) {
 			ssdfs_unregister_segbmap_user(pebc,
-						      &is_segbmap_user);
+						      &thread_state->is_segbmap_user);
 		}
 	} else {
 		err = should_be_thread_metadata_structure_user(pebc,
-							&is_maptbl_user,
-							&is_segbmap_user);
+							&thread_state->is_maptbl_user,
+							&thread_state->is_segbmap_user);
 		if (err == -EROFS) {
 			thread_state->err = -EROFS;
 			thread_state->state =
@@ -25198,17 +25243,17 @@ repeat:
 		break;
 
 	default:
-		if (kthread_should_stop()) {
+		if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 			thread_state->state =
 				SSDFS_FLUSH_THREAD_CHECK_STOP_CONDITION;
 		} else if (fsi->sb->s_flags & SB_RDONLY) {
-			if (is_maptbl_user) {
+			if (thread_state->is_maptbl_user) {
 				ssdfs_unregister_mapping_table_user(pebc,
-							    &is_maptbl_user);
+							    &thread_state->is_maptbl_user);
 			}
-			if (is_segbmap_user) {
+			if (thread_state->is_segbmap_user) {
 				ssdfs_unregister_segbmap_user(pebc,
-						      &is_segbmap_user);
+						      &thread_state->is_segbmap_user);
 			}
 
 			thread_state->err = -EROFS;
@@ -25283,15 +25328,15 @@ next_partial_step:
 			  thread_state->unfinished_reqs);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-		if (kthread_should_stop()) {
+		if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
 			goto next_partial_step;
 		} else if (err == -EROFS) {
 			goto sleep_flush_thread;
 		} else if (err) {
 			goto repeat;
 		} else {
-			ssdfs_register_mapping_table_user(pebc, &is_maptbl_user);
-			ssdfs_register_segbmap_user(pebc, &is_segbmap_user);
+			ssdfs_register_mapping_table_user(pebc, &thread_state->is_maptbl_user);
+			ssdfs_register_segbmap_user(pebc, &thread_state->is_segbmap_user);
 			goto next_partial_step;
 		}
 		break;
@@ -25388,7 +25433,7 @@ next_partial_step:
 				thread_state->state =
 					SSDFS_FLUSH_THREAD_GET_UPDATE_REQUEST;
 				goto next_partial_step;
-			} else if (kthread_should_stop())
+			} else if (FLUSH_THREAD_SHOULD_STOP(pebc))
 				goto repeat;
 			else
 				goto sleep_flush_thread;
@@ -25425,7 +25470,7 @@ next_partial_step:
 				thread_state->state =
 					SSDFS_FLUSH_THREAD_GET_CREATE_REQUEST;
 				goto next_partial_step;
-			} else if (kthread_should_stop())
+			} else if (FLUSH_THREAD_SHOULD_STOP(pebc))
 				goto repeat;
 			else
 				goto sleep_flush_thread;
@@ -25937,12 +25982,9 @@ next_partial_step:
 #endif /* CONFIG_SSDFS_DEBUG */
 		}
 
-		if (kthread_should_stop()) {
-			struct completion *ptr;
-
-			ptr = &pebc->thread[SSDFS_PEB_FLUSH_THREAD].full_stop;
-			complete_all(ptr);
-			return thread_state->err;
+		if (FLUSH_THREAD_SHOULD_STOP(pebc)) {
+			ssdfs_peb_thread_finish(pebc, type, thread_state->err);
+			return;
 		} else {
 			thread_state->state = SSDFS_FLUSH_THREAD_MUST_STOP_NOW;
 			goto sleep_failed_flush_thread;
@@ -26010,14 +26052,14 @@ sleep_flush_thread:
 	ssdfs_unlock_current_peb(pebc);
 
 	if (!has_dirty_folios && !has_flush_requests) {
-		if (is_maptbl_user) {
+		if (thread_state->is_maptbl_user) {
 			ssdfs_unregister_mapping_table_user(pebc,
-							    &is_maptbl_user);
+							    &thread_state->is_maptbl_user);
 		}
 
-		if (is_segbmap_user) {
+		if (thread_state->is_segbmap_user) {
 			ssdfs_unregister_segbmap_user(pebc,
-						      &is_segbmap_user);
+						      &thread_state->is_segbmap_user);
 		}
 	}
 
@@ -26027,25 +26069,9 @@ sleep_flush_thread:
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	wake_up_all(wait_queue);
-	{
-		DEFINE_WAIT_FUNC(wait, woken_wake_function);
-		add_wait_queue(wait_queue, &wait);
-		while (!FLUSH_THREAD_WAKE_CONDITION(pebc)) {
-			if (signal_pending(current)) {
-				break;
-			} else {
-				wait_woken(&wait, TASK_INTERRUPTIBLE,
-					   SSDFS_DEFAULT_TIMEOUT);
-			}
-		}
-		remove_wait_queue(wait_queue, &wait);
-	}
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("WAKE UP: seg %llu, peb_index %u\n",
-		  pebc->parent_si->seg_id, pebc->peb_index);
-#endif /* CONFIG_SSDFS_DEBUG */
-	goto repeat;
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_SLEEPING, NULL);
+	goto try_to_sleep;
 
 sleep_cur_seg_flush_thread:
 #ifdef CONFIG_SSDFS_DEBUG
@@ -26055,82 +26081,41 @@ sleep_cur_seg_flush_thread:
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	wake_up_all(wait_queue);
-	{
-		DEFINE_WAIT_FUNC(wait, woken_wake_function);
-		add_wait_queue(&fsi->pending_wq, &wait);
-		while (!FLUSH_THREAD_CUR_SEG_WAKE_CONDITION(pebc)) {
-			if (signal_pending(current))
-				break;
-			else
-				wait_woken(&wait, TASK_INTERRUPTIBLE, HZ);
-		}
-		remove_wait_queue(&fsi->pending_wq, &wait);
-	}
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("WAKE UP CURRENT SEGMENT: "
-		  "seg %llu, peb_index %u\n",
-		  pebc->parent_si->seg_id, pebc->peb_index);
-#endif /* CONFIG_SSDFS_DEBUG */
-	goto repeat;
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_SLEEP_CUR_SEG,
+					&fsi->pending_wq);
+	goto try_to_sleep;
 
 sleep_waiting_pending_updates:
 #ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("START SLEEP: wait next update: "
+	SSDFS_DBG("SLEEP: wait pending updates: "
 		  "seg %llu, peb_index %u\n",
 		  pebc->parent_si->seg_id, pebc->peb_index);
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	wake_up_all(wait_queue);
-	{
-		DEFINE_WAIT_FUNC(wait, woken_wake_function);
-		add_wait_queue(&fsi->pending_wq, &wait);
-		while (!FLUSH_THREAD_UPDATE_WAKE_CONDITION(pebc)) {
-			if (signal_pending(current))
-				break;
-			else
-				wait_woken(&wait, TASK_INTERRUPTIBLE, HZ);
-		}
-		remove_wait_queue(&fsi->pending_wq, &wait);
-	}
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("WAKE UP: "
-		  "seg %llu, peb_index %u\n",
-		  pebc->parent_si->seg_id, pebc->peb_index);
-#endif /* CONFIG_SSDFS_DEBUG */
-	goto repeat;
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_SLEEP_UPDATES,
+					&fsi->pending_wq);
+	goto try_to_sleep;
 
 sleep_waiting_pending_invalidations:
 #ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("START SLEEP: wait next invalidate: "
+	SSDFS_DBG("SLEEP: wait pending invalidations: "
 		  "seg %llu, peb_index %u\n",
 		  pebc->parent_si->seg_id, pebc->peb_index);
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	wake_up_all(wait_queue);
-	{
-		DEFINE_WAIT_FUNC(wait, woken_wake_function);
-		add_wait_queue(&fsi->pending_wq, &wait);
-		while (!FLUSH_THREAD_INVALIDATE_WAKE_CONDITION(pebc)) {
-			if (signal_pending(current))
-				break;
-			else
-				wait_woken(&wait, TASK_INTERRUPTIBLE, HZ);
-		}
-		remove_wait_queue(&fsi->pending_wq, &wait);
-	}
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("WAKE UP: "
-		  "seg %llu, peb_index %u\n",
-		  pebc->parent_si->seg_id, pebc->peb_index);
-#endif /* CONFIG_SSDFS_DEBUG */
-	goto repeat;
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_SLEEP_INVALIDATIONS,
+					&fsi->pending_wq);
+	goto try_to_sleep;
 
 sleep_failed_flush_thread:
-	if (is_maptbl_user) {
-		ssdfs_unregister_mapping_table_user(pebc, &is_maptbl_user);
+	if (thread_state->is_maptbl_user) {
+		ssdfs_unregister_mapping_table_user(pebc,
+						&thread_state->is_maptbl_user);
 	}
 	wake_up_all(wait_queue);
 
@@ -26139,11 +26124,71 @@ sleep_failed_flush_thread:
 	 * It only fails the requests that have been added after
 	 * the failure.
 	 */
-	do {
-		ssdfs_failed_flush_thread_reject_requests(pebc);
-		wait_event_interruptible(*wait_queue,
-				FLUSH_FAILED_THREAD_WAKE_CONDITION(pebc));
-	} while (!kthread_should_stop());
+	ssdfs_peb_thread_prepare_sleep(pebc, type,
+					SSDFS_PEB_THREAD_FAILED, NULL);
 
-	goto repeat;
+/*
+ * The thread checks the wake up condition of the sleep state.
+ * If the condition is true, then the thread continues the execution.
+ * Otherwise, the step of the thread's logic ends here. The thread
+ * will be woken up by wait queue or by timeout and the condition
+ * will be checked again.
+ */
+try_to_sleep:
+	switch (thread->sleep_state) {
+	case SSDFS_PEB_THREAD_SLEEPING:
+		can_continue = FLUSH_THREAD_WAKE_CONDITION(pebc);
+		timeout = SSDFS_DEFAULT_TIMEOUT;
+		break;
+
+	case SSDFS_PEB_THREAD_SLEEP_MOUNT:
+		can_continue = completion_done(&fsi->mount_end) ||
+				FLUSH_THREAD_SHOULD_STOP(pebc);
+		timeout = FLUSH_THREAD_MOUNT_WAIT_TIMEOUT;
+		break;
+
+	case SSDFS_PEB_THREAD_SLEEP_CUR_SEG:
+		can_continue = FLUSH_THREAD_CUR_SEG_WAKE_CONDITION(pebc);
+		timeout = HZ;
+		break;
+
+	case SSDFS_PEB_THREAD_SLEEP_UPDATES:
+		can_continue = FLUSH_THREAD_UPDATE_WAKE_CONDITION(pebc);
+		timeout = HZ;
+		break;
+
+	case SSDFS_PEB_THREAD_SLEEP_INVALIDATIONS:
+		can_continue = FLUSH_THREAD_INVALIDATE_WAKE_CONDITION(pebc);
+		timeout = HZ;
+		break;
+
+	case SSDFS_PEB_THREAD_FAILED:
+		ssdfs_failed_flush_thread_reject_requests(pebc);
+		can_continue = FLUSH_THREAD_SHOULD_STOP(pebc);
+		timeout = 0;
+		break;
+
+	default:
+		SSDFS_WARN("unexpected sleep state %#x: "
+			   "seg %llu, peb_index %u\n",
+			   thread->sleep_state,
+			   pebc->parent_si->seg_id, pebc->peb_index);
+		can_continue = true;
+		timeout = 0;
+		break;
+	}
+
+	if (can_continue) {
+		ssdfs_peb_thread_awake(pebc, type);
+
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("WAKE UP: seg %llu, peb_index %u\n",
+			  pebc->parent_si->seg_id, pebc->peb_index);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+		goto repeat;
+	}
+
+	if (timeout)
+		ssdfs_peb_thread_schedule_timeout(pebc, type, timeout);
 }
