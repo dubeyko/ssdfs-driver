@@ -1858,12 +1858,33 @@ bool is_segment_under_gc_activity(struct ssdfs_segment_info *si)
 	return atomic_read(&si->activity_type) == SSDFS_SEG_UNDER_GC_ACTIVITY;
 }
 
+/*
+ * ssdfs_revert_segment_to_regular_activity() - finish GC activity
+ * @si: pointer on segment object
+ *
+ * The GC's commit log requests could initiate the finishing of PEB
+ * migration by the flush thread. The flush thread switches
+ * the segment into SSDFS_SEG_UNDER_GC_FINISHING_MIGRATION state
+ * and it reverts the segment into SSDFS_SEG_UNDER_GC_ACTIVITY state
+ * at the end of migration finishing. The slow storage device
+ * could require a lot of time for the migration finishing
+ * (for example, USB storage with big erase block). If the GC
+ * thread gives up, then nobody reverts the segment into regular
+ * activity. As a result, the method waits without timeout.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EFAULT     - segment is under unexpected activity.
+ * %-ERESTARTSYS - waiting was interrupted by fatal signal.
+ */
 static inline
 int ssdfs_revert_segment_to_regular_activity(struct ssdfs_segment_info *si)
 {
 	wait_queue_head_t *wait_queue;
 	int activity_type;
-	int number_of_tries = 0;
+	long res;
 
 	wait_queue = &si->wait_queue[SSDFS_PEB_FLUSH_THREAD];
 
@@ -1878,19 +1899,26 @@ try_change_activity_type:
 		break;
 
 	case SSDFS_SEG_UNDER_GC_FINISHING_MIGRATION:
-		wait_event_killable_timeout(*wait_queue,
+		res = wait_event_killable_timeout(*wait_queue,
 				is_segment_under_gc_activity(si),
-				HZ);
+				SSDFS_DEFAULT_TIMEOUT);
+		if (res < 0) {
+			SSDFS_ERR("waiting has been interrupted: "
+				  "seg %llu, err %ld\n",
+				  si->seg_id, res);
+			return (int)res;
+		} else if (res == 0) {
+			/* timeout is elapsed: keep waiting */
+#ifdef CONFIG_SSDFS_DEBUG
+			SSDFS_DBG("segment %llu is still under "
+				  "finishing migration\n",
+				  si->seg_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+		}
 
-		if (number_of_tries < SSDFS_MAX_NUMBER_OF_TRIES) {
-			number_of_tries++;
-			goto try_change_activity_type;
-		}else
-			goto report_failure;
-		break;
+		goto try_change_activity_type;
 
 	default:
-report_failure:
 		SSDFS_WARN("segment %llu is under activity %#x\n",
 			   si->seg_id, activity_type);
 		return -EFAULT;

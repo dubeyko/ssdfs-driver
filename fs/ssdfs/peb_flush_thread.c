@@ -19093,6 +19093,7 @@ int __ssdfs_peb_finish_migration(struct ssdfs_peb_container *pebc)
 	struct ssdfs_peb_info *pebi;
 	struct ssdfs_peb_mapping_table *maptbl;
 	struct ssdfs_segment_request *req;
+	int err1;
 	int err = 0;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -19120,7 +19121,7 @@ int __ssdfs_peb_finish_migration(struct ssdfs_peb_container *pebc)
 			  "seg %llu, peb_index %u\n",
 			  pebc->parent_si->seg_id,
 			  pebc->peb_index);
-		goto finish_method;
+		goto revert_activity;
 	}
 
 	/*
@@ -19139,7 +19140,7 @@ int __ssdfs_peb_finish_migration(struct ssdfs_peb_container *pebc)
 			SSDFS_ERR("segment initialization failed: "
 				  "seg %llu, err %d\n",
 				  si->seg_id, err);
-			goto finish_method;
+			goto revert_activity;
 		}
 	}
 
@@ -19148,7 +19149,7 @@ int __ssdfs_peb_finish_migration(struct ssdfs_peb_container *pebc)
 		err = (req == NULL ? -ENOMEM : PTR_ERR(req));
 		SSDFS_ERR("fail to allocate request: "
 			  "err %d\n", err);
-		goto finish_method;
+		goto revert_activity;
 	}
 
 	ssdfs_request_init(req, si->fsi->pagesize);
@@ -19161,7 +19162,7 @@ int __ssdfs_peb_finish_migration(struct ssdfs_peb_container *pebc)
 			  "err %d\n", err);
 		ssdfs_put_request(req);
 		ssdfs_request_free(req, si);
-		goto finish_method;
+		goto revert_activity;
 	}
 
 	err = ssdfs_revert_segment_to_regular_activity(si);
@@ -19204,6 +19205,24 @@ finish_method:
 	FORGET_CODE_LINE(pebc);
 #endif /* CONFIG_SSDFS_DEBUG */
 	return err;
+
+revert_activity:
+	/*
+	 * The segment cannot remain under finishing migration
+	 * activity. Otherwise, the GC thread waits the end of
+	 * migration finishing forever and nobody is able to
+	 * finish the migration of the segment's PEBs.
+	 */
+	err1 = ssdfs_revert_segment_to_regular_activity(si);
+	if (unlikely(err1)) {
+		SSDFS_ERR("fail to revert segment to regular activity: "
+			  "seg %llu, peb_index %u, err %d\n",
+			  pebc->parent_si->seg_id,
+			  pebc->peb_index,
+			  err1);
+	}
+
+	goto finish_method;
 }
 
 static inline
