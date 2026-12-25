@@ -1148,9 +1148,10 @@ int ssdfs_find_using_segment(struct ssdfs_fs_info *fsi, int seg_type,
 #endif /* CONFIG_SSDFS_DEBUG */
 		goto finish_search;
 	} else {
+		err = res;
 		SSDFS_ERR("fail to find segment in range: "
 			  "start_seg %llu, end_seg %llu, err %d\n",
-			  start_seg, end_seg, res);
+			  start_seg, end_seg, err);
 		goto finish_search;
 	}
 
@@ -1278,9 +1279,10 @@ int ssdfs_find_using_invalidated_segment(struct ssdfs_fs_info *fsi,
 #endif /* CONFIG_SSDFS_DEBUG */
 		goto finish_search;
 	} else {
+		err = res;
 		SSDFS_ERR("fail to find segment in range: "
 			  "start_seg %llu, end_seg %llu, err %d\n",
-			  start_seg, end_seg, res);
+			  start_seg, end_seg, err);
 		goto finish_search;
 	}
 
@@ -1423,9 +1425,10 @@ int ssdfs_find_clean_segment(struct ssdfs_fs_info *fsi, int seg_type,
 #endif /* CONFIG_SSDFS_DEBUG */
 		goto finish_search;
 	} else {
+		err = res;
 		SSDFS_ERR("fail to find segment in range: "
 			  "start_seg %llu, end_seg %llu, err %d\n",
-			  start_seg, end_seg, res);
+			  start_seg, end_seg, err);
 		goto finish_search;
 	}
 
@@ -1529,9 +1532,10 @@ int ssdfs_find_dirty_segment(struct ssdfs_fs_info *fsi,
 #endif /* CONFIG_SSDFS_DEBUG */
 		goto finish_search;
 	} else {
+		err = res;
 		SSDFS_ERR("fail to find segment in range: "
 			  "start_seg %llu, end_seg %llu, err %d\n",
-			  start_seg, end_seg, res);
+			  start_seg, end_seg, err);
 		goto finish_search;
 	}
 
