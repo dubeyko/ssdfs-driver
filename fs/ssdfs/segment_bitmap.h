@@ -257,15 +257,6 @@ u16 SEG_BMAP_FRAGMENTS(u64 items_count)
 }
 
 static inline
-u16 ssdfs_segbmap_seg_2_fragment_index(u64 seg)
-{
-	u16 fragments_count = SEG_BMAP_FRAGMENTS(seg + 1);
-
-	BUG_ON(fragments_count == 0);
-	return fragments_count - 1;
-}
-
-static inline
 u32 ssdfs_segbmap_items_per_fragment(size_t fragment_size)
 {
 	u32 hdr_size = sizeof(struct ssdfs_segbmap_fragment_header);
@@ -287,6 +278,18 @@ u64 ssdfs_segbmap_define_first_fragment_item(pgoff_t fragment_index,
 					     size_t fragment_size)
 {
 	return fragment_index * ssdfs_segbmap_items_per_fragment(fragment_size);
+}
+
+static inline
+u16 ssdfs_segbmap_seg_2_fragment_index(u64 seg)
+{
+	u32 items_per_fragment = ssdfs_segbmap_items_per_fragment(PAGE_SIZE);
+	u64 fragment_index;
+
+	fragment_index = div_u64(seg, items_per_fragment);
+	BUG_ON(fragment_index >= U16_MAX);
+
+	return (u16)fragment_index;
 }
 
 static inline

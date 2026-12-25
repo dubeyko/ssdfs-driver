@@ -4894,11 +4894,9 @@ int ssdfs_segbmap_find_fragment(struct ssdfs_segment_bmap *segbmap,
 				u16 start_fragment, u16 max_fragment,
 				int *found_fragment)
 {
-	unsigned long *addr;
-	u16 long_offset;
-	u16 first_fragment;
 	u16 checking_fragment;
-	u16 size, requested_size, checked_size;
+	u16 checked_size;
+	unsigned long limit;
 	unsigned long found;
 	u16 i;
 	int err = 0;
@@ -4922,18 +4920,13 @@ int ssdfs_segbmap_find_fragment(struct ssdfs_segment_bmap *segbmap,
 		return -ENODATA;
 	}
 
-	long_offset = (start_fragment + BITS_PER_LONG - 1) / BITS_PER_LONG;
-	first_fragment = long_offset * BITS_PER_LONG;
-
-	checking_fragment = min_t(u16, start_fragment, first_fragment);
+	checking_fragment = start_fragment;
 	checked_size = max_fragment - checking_fragment;
 
 #ifdef CONFIG_SSDFS_DEBUG
 	SSDFS_DBG("start_fragment %u, max_fragment %u, "
-		  "long_offset %u, first_fragment %u, "
 		  "checking_fragment %u, checked_size %u\n",
 		  start_fragment, max_fragment,
-		  long_offset, first_fragment,
 		  checking_fragment, checked_size);
 #endif /* CONFIG_SSDFS_DEBUG */
 
@@ -5002,70 +4995,37 @@ check_presence_valid_fragments:
 			err = 0;
 	}
 
-	if (start_fragment < first_fragment) {
-		unsigned long value = *(fbmap + (long_offset - 1));
+	/*
+	 * Only fragments [start_fragment, start_fragment + checked_size)
+	 * are initialized. The search cannot go beyond these fragments:
+	 * (1) a fragment after max_fragment is out of the requested range;
+	 * (2) the state of a fragment under initialization is unknown yet.
+	 */
+	limit = (unsigned long)start_fragment + checked_size;
 
-		size = start_fragment - ((long_offset - 1) * BITS_PER_LONG);
-		size = min_t(u16, size, checked_size);
-		bitmap_clear(&value, 0, size);
-
-		if (value != 0) {
-			found = __ffs(value);
-			*found_fragment = start_fragment + (u16)(found - size);
-			return 0;
-		} else {
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find fragment: "
-				  "value %#lx\n",
-				  value);
-#endif /* CONFIG_SSDFS_DEBUG */
-			return -ENODATA;
-		}
-	} else {
-		/* first_fragment <= start_fragment */
-		addr = fbmap + long_offset;
-		requested_size = max_fragment - first_fragment;
-		size = min_t(u16, requested_size, checked_size);
-
-		if (size == 0) {
-			*found_fragment = first_fragment;
-			SSDFS_DBG("no valid fragments yet: "
-				  "fragment %u is under initialization\n",
-				  first_fragment);
-			return -EAGAIN;
-		}
-
-		found = find_first_bit(addr, size);
-
-		/*
-		 * If the bit is not found, then found == size.
-		 * And found + first_fragment is the index of the first
-		 * fragment under initialization (if size < requested_size).
-		 */
-		*found_fragment = first_fragment + found;
-		BUG_ON(*found_fragment >= U16_MAX);
-
-		if (found >= size) {
-			if (size < requested_size) {
-#ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("Wait init of fragment %d\n",
-					  *found_fragment);
-#endif /* CONFIG_SSDFS_DEBUG */
-				return -EAGAIN;
-			} else {
-#ifdef CONFIG_SSDFS_DEBUG
-				SSDFS_DBG("unable to find fragment: "
-					  "found %lu, size %u\n",
-					  found, size);
-#endif /* CONFIG_SSDFS_DEBUG */
-				return -ENODATA;
-			}
-		}
-
+	found = find_next_bit(fbmap, limit, start_fragment);
+	if (found < limit) {
+		*found_fragment = (int)found;
 		return 0;
 	}
 
-	return -ERANGE;
+	if (checked_size < (max_fragment - start_fragment)) {
+		/* fragment #limit is under initialization */
+		*found_fragment = (int)limit;
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("Wait init of fragment %d\n",
+			  *found_fragment);
+#endif /* CONFIG_SSDFS_DEBUG */
+		return -EAGAIN;
+	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("unable to find fragment: "
+		  "start_fragment %u, max_fragment %u\n",
+		  start_fragment, max_fragment);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return -ENODATA;
 }
 
 /*
@@ -5730,13 +5690,17 @@ int __ssdfs_segbmap_find(struct ssdfs_segment_bmap *segbmap,
 		return err;
 	}
 
-	start_fragment = SEG_BMAP_FRAGMENTS(start + 1);
-	if (start_fragment > 0)
-		start_fragment -= 1;
+	start_fragment = ssdfs_segbmap_seg_2_fragment_index(start);
+	max_fragment = ssdfs_segbmap_seg_2_fragment_index(max - 1) + 1;
+	max_fragment = min_t(int, max_fragment, segbmap->fragments_count);
 
-	max_fragment = SEG_BMAP_FRAGMENTS(max);
-	if (start_fragment >= max_fragment)
-		max_fragment = start_fragment + 1;
+	if (start_fragment >= max_fragment) {
+#ifdef CONFIG_SSDFS_DEBUG
+		SSDFS_DBG("start_fragment %d >= max_fragment %d\n",
+			  start_fragment, max_fragment);
+#endif /* CONFIG_SSDFS_DEBUG */
+		return -ENODATA;
+	}
 
 	do {
 		u64 found_for_iter = U64_MAX;
