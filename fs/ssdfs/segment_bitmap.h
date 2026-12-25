@@ -234,29 +234,6 @@ u32 SEG_BMAP_BYTES(u64 items_count)
 }
 
 static inline
-u16 SEG_BMAP_FRAGMENTS(u64 items_count)
-{
-	u32 hdr_size = sizeof(struct ssdfs_segbmap_fragment_header);
-	u32 bytes = SEG_BMAP_BYTES(items_count);
-	u32 pages, fragments;
-
-	pages = (bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
-	bytes += pages * hdr_size;
-
-	fragments = (bytes + PAGE_SIZE - 1) >> PAGE_SHIFT;
-	BUG_ON(fragments >= U16_MAX);
-
-#ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("items_count %llu, pages %u, "
-		  "bytes %u, fragments %u\n",
-		  items_count, pages,
-		  bytes, fragments);
-#endif /* CONFIG_SSDFS_DEBUG */
-
-	return (u16)fragments;
-}
-
-static inline
 u32 ssdfs_segbmap_items_per_fragment(size_t fragment_size)
 {
 	u32 hdr_size = sizeof(struct ssdfs_segbmap_fragment_header);
@@ -271,6 +248,25 @@ u32 ssdfs_segbmap_items_per_fragment(size_t fragment_size)
 	BUG_ON(items >= U32_MAX);
 
 	return (u32)items;
+}
+
+/*
+ * SEG_BMAP_FRAGMENTS() - calculate number of segment bitmap's fragments
+ * @items_count: number of segments in the volume
+ *
+ * Every fragment contains the header and
+ * ssdfs_segbmap_items_per_fragment() items.
+ */
+static inline
+u16 SEG_BMAP_FRAGMENTS(u64 items_count)
+{
+	u32 items_per_fragment = ssdfs_segbmap_items_per_fragment(PAGE_SIZE);
+	u64 fragments;
+
+	fragments = DIV_ROUND_UP_ULL(items_count, items_per_fragment);
+	BUG_ON(fragments >= U16_MAX);
+
+	return (u16)fragments;
 }
 
 static inline
