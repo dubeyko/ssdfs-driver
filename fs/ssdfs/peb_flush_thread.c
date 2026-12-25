@@ -10722,6 +10722,37 @@ int ssdfs_check_sync_move_request(struct ssdfs_fs_info *fsi,
 }
 
 /*
+ * ssdfs_peb_forget_move_request_folios() - forget folios of move request
+ * @req: move request that has not been issued
+ *
+ * The move request contains the folios of the source request. The folios
+ * have been added into the move request without taking the references.
+ * If the move request has not been issued, then nobody finishes
+ * the writeback of these folios on behalf of the move request.
+ * The source request still owns the folios and finishes the writeback.
+ * So, the move request simply needs to forget the folios before freeing.
+ */
+static
+void ssdfs_peb_forget_move_request_folios(struct ssdfs_segment_request *req)
+{
+	struct ssdfs_content_block *blk_state;
+	int i, j;
+
+	for (i = 0; i < req->result.content.count; i++) {
+		blk_state = &req->result.content.blocks[i].new_state;
+
+		for (j = 0; j < folio_batch_count(&blk_state->batch); j++) {
+			ssdfs_request_writeback_folios_dec(req);
+			blk_state->batch.folios[j] = NULL;
+		}
+
+		folio_batch_reinit(&blk_state->batch);
+	}
+
+	req->result.content.count = 0;
+}
+
+/*
  * ssdfs_peb_move_extent() - move inflated user data's extent
  * @pebi: pointer on PEB object
  * @req: I/O request
@@ -10829,6 +10860,7 @@ int ssdfs_peb_move_extent(struct ssdfs_peb_info *pebi,
 				  req->place.start.seg_id,
 				  pebi->peb_id,
 				  err);
+			ssdfs_peb_forget_move_request_folios(move_req);
 			goto free_peb_moving_request;
 		}
 
