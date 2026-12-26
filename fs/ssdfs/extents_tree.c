@@ -11126,7 +11126,6 @@ int ssdfs_extents_btree_node_find_range(struct ssdfs_btree_node *node,
 						end_hash,
 						search);
 	if (res == -ENODATA) {
-		/* continue extract the fork */
 		err = res;
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("items_count %u, items_capacity %u, "
@@ -11134,6 +11133,24 @@ int ssdfs_extents_btree_node_find_range(struct ssdfs_btree_node *node,
 			  items_count, items_capacity,
 			  start_hash, end_hash, err);
 #endif /* CONFIG_SSDFS_DEBUG */
+
+		if (search->request.type == SSDFS_BTREE_SEARCH_ADD_RANGE) {
+			/*
+			 * The result buffer contains the forks that should
+			 * be added into the node (for example, the forks
+			 * moved from a sibling node). And the requested
+			 * range is out of the node. So, the place of
+			 * the range and the count of the forks have been
+			 * defined already. Extracting the forks of the node
+			 * resets search->result.count and, finally,
+			 * search->request.count. As a result,
+			 * ssdfs_generic_insert_range() fails because
+			 * search->result.count is zero.
+			 */
+			return err;
+		}
+
+		/* continue extract the fork */
 	} else if (res) {
 		SSDFS_ERR("items_count %u, items_capacity %u, "
 			  "start_hash %llx, end_hash %llx, err %d\n",
