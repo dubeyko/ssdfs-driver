@@ -8768,6 +8768,7 @@ int __ssdfs_peb_update_block(struct ssdfs_peb_info *pebi,
 		blk_state = ssdfs_segment_blk_bmap_get_block_state(seg_blkbmap,
 								   pebi, blk);
 		if (blk_state < 0) {
+			err = blk_state;
 			SSDFS_ERR("fail to detect block %u state: "
 				  "err %d\n", blk, err);
 			res = err;

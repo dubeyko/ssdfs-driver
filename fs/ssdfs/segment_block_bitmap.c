@@ -753,6 +753,7 @@ int ssdfs_segment_blk_bmap_get_block_state(struct ssdfs_segment_blk_bmap *ptr,
 	}
 
 	if (bmap_index == SSDFS_PEB_BLK_BMAP_INDEX_MAX) {
+		err = -ERANGE;
 		SSDFS_ERR("fail to define bmap_index: "
 			  "seg %llu, peb_index %u, err %d\n",
 			  ptr->parent_si->seg_id,
