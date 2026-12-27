@@ -7342,6 +7342,43 @@ int ssdfs_add_request_into_update_queue(struct ssdfs_segment_info *si,
 					   batch->place.len,
 					   req);
 
+	/*
+	 * Find the PEB container before the request is added into
+	 * the pool and the batch is advanced. The caller waits for
+	 * every request in the pool and discards the not processed
+	 * folios of the batch if the request cannot be prepared.
+	 */
+	table = si->blk2off_table;
+	logical_blk = batch->place.start.blk_index;
+	len = batch->place.len;
+
+	po_desc = ssdfs_blk2off_table_convert(table, logical_blk,
+						&peb_index, NULL, &pos);
+	if (IS_ERR_OR_NULL(po_desc)) {
+		err = (po_desc == NULL ? -ERANGE : PTR_ERR(po_desc));
+		SSDFS_ERR("fail to convert: "
+			  "logical_blk %u, err %d\n",
+			  logical_blk, err);
+		goto fail_add_request_into_update_queue;
+	}
+
+	if (peb_index >= si->pebs_count) {
+		err = -ERANGE;
+		SSDFS_ERR("peb_index %u >= si->pebs_count %u\n",
+			  peb_index, si->pebs_count);
+		goto fail_add_request_into_update_queue;
+	}
+
+	pebc = SEG2PEBC(si, peb_index);
+
+	if (!pebc) {
+		err = -ENOENT;
+		SSDFS_ERR("PEB container has not been allocated: "
+			  "seg %llu, peb_index %u\n",
+			  si->seg_id, peb_index);
+		goto fail_add_request_into_update_queue;
+	}
+
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(batch->content.count == 0);
 	BUG_ON(not_proccessed == 0);
@@ -7413,37 +7450,6 @@ int ssdfs_add_request_into_update_queue(struct ssdfs_segment_info *si,
 
 	pool->pointers[pool->count] = req;
 	pool->count++;
-
-	table = si->blk2off_table;
-	logical_blk = batch->place.start.blk_index;
-	len = batch->place.len;
-
-	po_desc = ssdfs_blk2off_table_convert(table, logical_blk,
-						&peb_index, NULL, &pos);
-	if (IS_ERR_OR_NULL(po_desc)) {
-		err = (po_desc == NULL ? -ERANGE : PTR_ERR(po_desc));
-		SSDFS_ERR("fail to convert: "
-			  "logical_blk %u, err %d\n",
-			  logical_blk, err);
-		goto fail_add_request_into_update_queue;
-	}
-
-	if (peb_index >= si->pebs_count) {
-		err = -ERANGE;
-		SSDFS_ERR("peb_index %u >= si->pebs_count %u\n",
-			  peb_index, si->pebs_count);
-		goto fail_add_request_into_update_queue;
-	}
-
-	pebc = SEG2PEBC(si, peb_index);
-
-	if (!pebc) {
-		err = -ENOENT;
-		SSDFS_ERR("PEB container has not been allocated: "
-			  "seg %llu, peb_index %u\n",
-			  si->seg_id, peb_index);
-		goto fail_add_request_into_update_queue;
-	}
 
 	update_rq = &pebc->update_rq;
 
