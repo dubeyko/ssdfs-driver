@@ -21899,8 +21899,14 @@ int ssdfs_execute_update_request_state(struct ssdfs_peb_container *pebc)
 			thread_state->unfinished_reqs--;
 #endif /* CONFIG_SSDFS_DEBUG */
 
+			/*
+			 * The log creation could be skipped because
+			 * COMMIT_LOG_NOW was the first request in
+			 * the queue. The flush requests have to be
+			 * stored into the created log.
+			 */
 			state = atomic_read(&pebi->current_log.state);
-			if (state == SSDFS_LOG_COMMITTED) {
+			if (state != SSDFS_LOG_CREATED) {
 				thread_state->state =
 				  SSDFS_FLUSH_THREAD_NEED_CREATE_LOG;
 			} else {
