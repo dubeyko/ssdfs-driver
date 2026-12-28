@@ -4066,6 +4066,7 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 	int free_blks;
 	int used_blks;
 	int invalid_blks;
+	int res = 0;
 	int err, err2;
 
 #ifdef CONFIG_SSDFS_DEBUG
@@ -4140,11 +4141,18 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 	if (err == -E2BIG) {
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("extent allocated partially: "
-			  "logical_offset %llu, data_bytes %u\n",
+			  "logical_offset %llu, data_bytes %u, "
+			  "extent (start %u, len %u)\n",
 			  batch->requested_extent.logical_offset,
-			  batch->requested_extent.data_bytes);
+			  batch->requested_extent.data_bytes,
+			  extent->start_lblk, extent->len);
 #endif /* CONFIG_SSDFS_DEBUG */
-		return -EAGAIN;
+		/*
+		 * The partially allocated extent is processed as
+		 * the whole one. The caller will allocate the rest
+		 * of the extent by the next call.
+		 */
+		res = -EAGAIN;
 	} else if (unlikely(err)) {
 		free_blks = ssdfs_segment_blk_bmap_get_free_pages(blk_bmap);
 		used_blks = ssdfs_segment_blk_bmap_get_used_pages(blk_bmap);
@@ -4187,7 +4195,7 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 		goto cancel_extent_allocation;
 	}
 
-	return 0;
+	return res;
 
 cancel_extent_allocation:
 	/*
