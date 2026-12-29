@@ -1686,7 +1686,9 @@ int ssdfs_testing_extents_tree_add_block(struct ssdfs_fs_info *fsi,
 	ssdfs_request_define_segment(seg_id, req);
 	ssdfs_request_define_volume_extent(logical_blk, 1, req);
 
+	down_write(&SSDFS_I(fsi->testing_inode)->lock);
 	err = ssdfs_extents_tree_add_extent(fsi->testing_inode, req);
+	up_write(&SSDFS_I(fsi->testing_inode)->lock);
 	if (err) {
 		SSDFS_ERR("fail to add extent: "
 			  "ino %llu, logical_offset %llu, "

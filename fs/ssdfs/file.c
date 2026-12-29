@@ -2391,7 +2391,10 @@ int ssdfs_issue_async_block_write_request(struct writeback_control *wbc,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	if (need_add_block(folio)) {
+		/* ii->lock -> current data segment's lock */
+		down_write(&ii->lock);
 		err = ssdfs_segment_add_data_block_async(fsi, pool, batch);
+		up_write(&ii->lock);
 		if (err == -EAGAIN) {
 			SSDFS_DBG("wait finishing requests in pool\n");
 			return err;
@@ -2464,7 +2467,10 @@ int ssdfs_issue_sync_block_write_request(struct writeback_control *wbc,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	if (need_add_block(folio)) {
+		/* ii->lock -> current data segment's lock */
+		down_write(&ii->lock);
 		err = ssdfs_segment_add_data_block_sync(fsi, pool, batch);
+		up_write(&ii->lock);
 		if (err == -EAGAIN) {
 			SSDFS_DBG("wait finishing requests in pool\n");
 			return err;
@@ -2539,7 +2545,10 @@ int ssdfs_issue_async_extent_write_request(struct writeback_control *wbc,
 	pool->fdp_write_stream = ii->fdp_write_stream;
 
 	if (need_add_block(folio)) {
+		/* ii->lock -> current data segment's lock */
+		down_write(&ii->lock);
 		err = ssdfs_segment_add_data_extent_async(fsi, pool, batch);
+		up_write(&ii->lock);
 		if (err == -EAGAIN) {
 			SSDFS_DBG("wait finishing requests in pool\n");
 			return err;
@@ -2614,7 +2623,10 @@ int ssdfs_issue_sync_extent_write_request(struct writeback_control *wbc,
 	pool->fdp_write_stream = ii->fdp_write_stream;
 
 	if (need_add_block(folio)) {
+		/* ii->lock -> current data segment's lock */
+		down_write(&ii->lock);
 		err = ssdfs_segment_add_data_extent_sync(fsi, pool, batch);
+		up_write(&ii->lock);
 		if (err == -EAGAIN) {
 			SSDFS_DBG("wait finishing requests in pool\n");
 			return err;

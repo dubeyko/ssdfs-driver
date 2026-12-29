@@ -2592,6 +2592,7 @@ bool ssdfs_extents_tree_has_logical_block(u64 blk_offset, struct inode *inode)
  * @req: pointer on segment request [in]
  *
  * This method tries to add an extent into extents tree.
+ * The caller has to hold ii->lock for write.
  *
  * RETURN:
  * [success]
@@ -2635,7 +2636,7 @@ int ssdfs_extents_tree_add_extent(struct inode *inode,
 		  req->place.start.blk_index, req->place.len);
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
 
-	down_write(&ii->lock);
+	lockdep_assert_held_write(&ii->lock);
 
 	tree = SSDFS_EXTREE(ii);
 	if (!tree) {
@@ -2682,8 +2683,6 @@ int ssdfs_extents_tree_add_extent(struct inode *inode,
 	}
 
 finish_add_extent:
-	up_write(&ii->lock);
-
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
 	SSDFS_ERR("finished\n");
 #else

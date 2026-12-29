@@ -3930,12 +3930,18 @@ int ssdfs_add_request_into_create_queue(struct ssdfs_current_segment *cur_seg,
 	inode = folio->mapping->host;
 
 	ii = SSDFS_I(inode);
-	down_write(&ii->lock);
+
+	/*
+	 * The caller has to take ii->lock before the current
+	 * data segment's lock. Setxattr takes the current data
+	 * segment's lock under ii->lock to store xattr blob.
+	 */
+	lockdep_assert_held_write(&ii->lock);
+
 	etree = SSDFS_EXTREE(ii);
 	if (!etree) {
 		err = ssdfs_extents_tree_create(fsi, ii);
 		if (unlikely(err)) {
-			up_write(&ii->lock);
 			SSDFS_ERR("fail to create extents tree: "
 				  "ino %llu, err %d\n",
 				  batch->requested_extent.ino, err);
@@ -3944,7 +3950,6 @@ int ssdfs_add_request_into_create_queue(struct ssdfs_current_segment *cur_seg,
 
 		etree = SSDFS_EXTREE(ii);
 	}
-	up_write(&ii->lock);
 
 #ifdef CONFIG_SSDFS_DEBUG
 	BUG_ON(!etree);
