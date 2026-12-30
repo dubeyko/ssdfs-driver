@@ -10513,13 +10513,17 @@ finish_table_modification:
 }
 
 /*
- * ssdfs_blk2off_table_bmap_allocate() - find vacant and set logical block
+ * ssdfs_blk2off_table_bmap_allocate_partial_extent() - allocate partial extent
  * @lbmap: bitmap array pointer
  * @bitmap_index: index of bitmap in array
  * @start_blk: start block for search
  * @len: requested length
  * @max_blks: upper bound for search
  * @extent: pointer on found extent of logical blocks [out]
+ *
+ * This method finds the first vacant logical block and allocates
+ * the extent until the next used logical block. The allocated
+ * extent can be shorter than requested one.
  *
  * RETURN:
  * [success]
@@ -10529,11 +10533,11 @@ finish_table_modification:
  * %-ENODATA    - unable to allocate.
  */
 static inline
-int ssdfs_blk2off_table_bmap_allocate(struct ssdfs_bitmap_array *lbmap,
-					int bitmap_index,
-					u16 start_blk, u16 len,
-					u16 max_blks,
-					struct ssdfs_blk2off_range *extent)
+int ssdfs_blk2off_table_bmap_allocate_partial_extent(struct ssdfs_bitmap_array *lbmap,
+						    int bitmap_index,
+						    u16 start_blk, u16 len,
+						    u16 max_blks,
+						    struct ssdfs_blk2off_range *extent)
 {
 	unsigned long found, end;
 	int err;
@@ -10659,25 +10663,175 @@ int ssdfs_blk2off_table_bmap_allocate(struct ssdfs_bitmap_array *lbmap,
 }
 
 /*
- * ssdfs_blk2off_table_allocate_extent() - allocate vacant extent
- * @table: pointer on table object
+ * ssdfs_blk2off_table_bmap_allocate_whole_extent() - allocate whole extent
+ * @lbmap: bitmap array pointer
+ * @bitmap_index: index of bitmap in array
+ * @start_blk: start block for search
  * @len: requested length
- * @max_blk: upper bound for logical block search
- * @extent: pointer on found extent [out]
+ * @max_blks: upper bound for search
+ * @extent: pointer on found extent of logical blocks [out]
  *
- * This method tries to allocate vacant extent.
+ * This method finds the first vacant area of @len logical blocks
+ * (not just a vacant logical block) and allocates the whole extent.
+ * It never allocates a shorter extent.
  *
  * RETURN:
  * [success]
  * [failure] - error code:
  *
+ * %-EINVAL     - invalid input.
+ * %-ENOMEM     - fail to resize the bitmap.
+ * %-ENODATA    - unable to allocate.
+ */
+static inline
+int ssdfs_blk2off_table_bmap_allocate_whole_extent(struct ssdfs_bitmap_array *lbmap,
+						  int bitmap_index,
+						  u16 start_blk, u16 len,
+						  u16 max_blks,
+						  struct ssdfs_blk2off_range *extent)
+{
+	unsigned long found, size;
+	int err;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!lbmap || !extent);
+
+	SSDFS_DBG("lbmap %p, bitmap_index %d, "
+		  "start_blk %u, len %u, "
+		  "max_blks %u, extent %p, "
+		  "lbmap->bits_count %u\n",
+		  lbmap, bitmap_index,
+		  start_blk, len, max_blks, extent,
+		  lbmap->bits_count);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (bitmap_index >= SSDFS_LBMAP_ARRAY_MAX) {
+		SSDFS_ERR("invalid bitmap index %d\n",
+			  bitmap_index);
+		return -EINVAL;
+	}
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!lbmap->array[bitmap_index]);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	if (len == 0 || len > max_blks) {
+		SSDFS_DBG("unable to allocate: len %u, max_blks %u\n",
+			  len, max_blks);
+		return -ENODATA;
+	}
+
+	if (lbmap->bits_count < max_blks) {
+		/* the whole range [0, max_blks) has to be searched */
+		err = ssdfs_blk2off_table_resize_bitmap_array(lbmap,
+							     max_blks);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to realloc bitmap array: "
+				  "err %d\n", err);
+			return err;
+		}
+	}
+
+	size = min_t(unsigned long, lbmap->bits_count, max_blks);
+	if (start_blk >= size) {
+		SSDFS_DBG("unable to allocate: start_blk %u, size %lu\n",
+			  start_blk, size);
+		return -ENODATA;
+	}
+
+	found = bitmap_find_next_zero_area(lbmap->array[bitmap_index],
+					   size, start_blk, len, 0);
+	if (found >= size || (found + len) > size) {
+		SSDFS_DBG("unable to allocate: len %u\n", len);
+		return -ENODATA;
+	}
+
+	bitmap_set(lbmap->array[bitmap_index], found, len);
+
+	extent->start_lblk = (u16)found;
+	extent->len = len;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("found extent (start %u, len %u)\n",
+		  extent->start_lblk, extent->len);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	return 0;
+}
+
+/*
+ * ssdfs_blk2off_table_bmap_allocate() - find vacant and set logical blocks
+ * @lbmap: bitmap array pointer
+ * @bitmap_index: index of bitmap in array
+ * @start_blk: start block for search
+ * @len: requested length
+ * @max_blks: upper bound for search
+ * @mode: allocation mode
+ * @extent: pointer on found extent of logical blocks [out]
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
+ * %-EAGAIN     - allocated extent hasn't requested length.
+ * %-ENODATA    - unable to allocate.
+ */
+static inline
+int ssdfs_blk2off_table_bmap_allocate(struct ssdfs_bitmap_array *lbmap,
+					int bitmap_index,
+					u16 start_blk, u16 len,
+					u16 max_blks, int mode,
+					struct ssdfs_blk2off_range *extent)
+{
+	switch (mode) {
+	case SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT:
+		return ssdfs_blk2off_table_bmap_allocate_partial_extent(lbmap,
+							bitmap_index,
+							start_blk, len,
+							max_blks, extent);
+
+	case SSDFS_BLK2OFF_ALLOC_WHOLE_EXTENT:
+		return ssdfs_blk2off_table_bmap_allocate_whole_extent(lbmap,
+							bitmap_index,
+							start_blk, len,
+							max_blks, extent);
+
+	default:
+		SSDFS_ERR("unexpected allocation mode %#x\n", mode);
+		break;
+	}
+
+	return -EINVAL;
+}
+
+/*
+ * ssdfs_blk2off_table_allocate_extent() - allocate vacant extent
+ * @table: pointer on table object
+ * @len: requested length
+ * @max_blk: upper bound for logical block search
+ * @mode: allocation mode
+ * @extent: pointer on found extent [out]
+ *
+ * This method tries to allocate vacant extent. The extent
+ * can be shorter than requested one in the case of
+ * SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT mode. The
+ * SSDFS_BLK2OFF_ALLOC_WHOLE_EXTENT mode allocates
+ * the extent of @len logical blocks or nothing.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-EINVAL     - invalid input.
  * %-ERANGE     - internal logic error.
  * %-EAGAIN     - table doesn't prepared for this change yet.
- * %-ENODATA    - bitmap hasn't vacant logical blocks.
+ * %-ENODATA    - bitmap hasn't vacant logical blocks
+ *                (or vacant extent of @len logical blocks).
  * %-E2BIG      - requested extent is not allocated fully.
  */
 int ssdfs_blk2off_table_allocate_extent(struct ssdfs_blk2off_table *table,
-					u16 len, u32 max_blk,
+					u16 len, u32 max_blk, int mode,
 					struct ssdfs_blk2off_range *extent)
 {
 	void *kaddr;
@@ -10694,22 +10848,33 @@ int ssdfs_blk2off_table_allocate_extent(struct ssdfs_blk2off_table *table,
 #endif /* CONFIG_SSDFS_DEBUG */
 
 #ifdef CONFIG_SSDFS_TRACK_API_CALL
-	SSDFS_ERR("table %p, len %u, max_blk %u, extent %p, "
+	SSDFS_ERR("table %p, len %u, max_blk %u, mode %#x, extent %p, "
 		  "used_logical_blks %u, free_logical_blks %u, "
 		  "last_allocated_blk %u\n",
-		  table, len, max_blk, extent,
+		  table, len, max_blk, mode, extent,
 		  table->used_logical_blks,
 		  table->free_logical_blks,
 		  table->last_allocated_blk);
 #else
-	SSDFS_DBG("table %p, len %u, max_blk %u, extent %p, "
+	SSDFS_DBG("table %p, len %u, max_blk %u, mode %#x, extent %p, "
 		  "used_logical_blks %u, free_logical_blks %u, "
 		  "last_allocated_blk %u\n",
-		  table, len, max_blk, extent,
+		  table, len, max_blk, mode, extent,
 		  table->used_logical_blks,
 		  table->free_logical_blks,
 		  table->last_allocated_blk);
 #endif /* CONFIG_SSDFS_TRACK_API_CALL */
+
+	switch (mode) {
+	case SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT:
+	case SSDFS_BLK2OFF_ALLOC_WHOLE_EXTENT:
+		/* expected mode */
+		break;
+
+	default:
+		SSDFS_ERR("unexpected allocation mode %#x\n", mode);
+		return -EINVAL;
+	}
 
 	if (atomic_read(&table->state) <= SSDFS_BLK2OFF_OBJECT_PARTIAL_INIT) {
 		SSDFS_DBG("unable to allocate before initialization\n");
@@ -10768,7 +10933,7 @@ int ssdfs_blk2off_table_allocate_extent(struct ssdfs_blk2off_table *table,
 	err = ssdfs_blk2off_table_bmap_allocate(&table->lbmap,
 						SSDFS_LBMAP_STATE_INDEX,
 						start_blk, len,
-						max_blk,
+						max_blk, mode,
 						extent);
 	if (err == -EAGAIN) {
 		err = -E2BIG;
@@ -10802,7 +10967,7 @@ try_next_range:
 
 	err = ssdfs_blk2off_table_bmap_allocate(&table->lbmap,
 						SSDFS_LBMAP_STATE_INDEX,
-						0, len, start_blk,
+						0, len, start_blk, mode,
 						extent);
 	if (err == -EAGAIN) {
 		err = -E2BIG;
@@ -11119,7 +11284,9 @@ int ssdfs_blk2off_table_allocate_block(struct ssdfs_blk2off_table *table,
 		  max_blk);
 #endif /* CONFIG_SSDFS_DEBUG */
 
-	err = ssdfs_blk2off_table_allocate_extent(table, 1, max_blk, &extent);
+	err = ssdfs_blk2off_table_allocate_extent(table, 1, max_blk,
+					SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT,
+					&extent);
 	if (err) {
 		SSDFS_ERR("fail to allocate logical block: err %d\n",
 			  err);

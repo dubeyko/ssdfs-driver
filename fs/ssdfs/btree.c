@@ -1620,6 +1620,13 @@ int ssdfs_current_segment_pre_allocate_node(int node_type,
 	ssdfs_request_init(req, fsi->pagesize);
 	ssdfs_get_request(req);
 
+	/*
+	 * The node's extent cannot be split between segments.
+	 * Moreover, a partially allocated extent is queued anyway
+	 * and the request cannot be freed on error.
+	 */
+	req->private.flags |= SSDFS_REQ_WHOLE_EXTENT;
+
 	ino = node->tree->owner_ino;
 	logical_offset = (u64)node->node_id * node->node_size;
 	ssdfs_request_prepare_logical_extent(ino,

@@ -181,6 +181,16 @@ enum {
 	SSDFS_LBMAP_ARRAY_MAX,
 };
 
+/*
+ * Logical extent allocation modes
+ */
+enum {
+	SSDFS_BLK2OFF_ALLOC_UNKNOWN_MODE,
+	SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT,
+	SSDFS_BLK2OFF_ALLOC_WHOLE_EXTENT,
+	SSDFS_BLK2OFF_ALLOC_MODE_MAX
+};
+
 
 /*
  * struct ssdfs_bitmap_array - bitmap array
@@ -414,7 +424,7 @@ int ssdfs_blk2off_table_allocate_block(struct ssdfs_blk2off_table *table,
 					u32 max_blk,
 					u16 *logical_blk);
 int ssdfs_blk2off_table_allocate_extent(struct ssdfs_blk2off_table *table,
-					u16 len, u32 max_blk,
+					u16 len, u32 max_blk, int mode,
 					struct ssdfs_blk2off_range *extent);
 int ssdfs_blk2off_table_cancel_extent_allocation(struct ssdfs_blk2off_table *table,
 					struct ssdfs_blk2off_range *extent);

@@ -4117,7 +4117,9 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 
 	extent = &batch->allocated_extent;
 	err = ssdfs_blk2off_table_allocate_extent(table, reserved_blks,
-						  capacity, extent);
+					capacity,
+					SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT,
+					extent);
 	if (err == -EAGAIN) {
 		struct completion *end = &table->full_init_end;
 
@@ -4129,9 +4131,10 @@ int __ssdfs_blk2off_table_allocate_extent(struct ssdfs_current_segment *cur_seg,
 		}
 
 		err = ssdfs_blk2off_table_allocate_extent(table,
-							  reserved_blks,
-							  capacity,
-							  extent);
+					reserved_blks,
+					capacity,
+					SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT,
+					extent);
 	}
 
 	if (err == -E2BIG) {
@@ -6028,6 +6031,32 @@ int ssdfs_segment_add_data_extent_async(struct ssdfs_fs_info *fsi,
 }
 
 /*
+ * ssdfs_segment_allocate_logical_extent() - allocate extent of logical blocks
+ * @table: offset translation table
+ * @req: segment request
+ * @len: requested length
+ * @capacity: upper bound for logical block search
+ * @extent: allocated extent [out]
+ *
+ * The request with SSDFS_REQ_WHOLE_EXTENT flag cannot use a shorter
+ * extent. The whole extent is allocated or nothing (-ENODATA).
+ */
+static inline
+int ssdfs_segment_allocate_logical_extent(struct ssdfs_blk2off_table *table,
+					  struct ssdfs_segment_request *req,
+					  u16 len, u32 capacity,
+					  struct ssdfs_blk2off_range *extent)
+{
+	int mode = SSDFS_BLK2OFF_ALLOC_PARTIAL_EXTENT;
+
+	if (req->private.flags & SSDFS_REQ_WHOLE_EXTENT)
+		mode = SSDFS_BLK2OFF_ALLOC_WHOLE_EXTENT;
+
+	return ssdfs_blk2off_table_allocate_extent(table, len, capacity,
+						   mode, extent);
+}
+
+/*
  * __ssdfs_segment_add_extent() - add new extent into segment
  * @cur_seg: current segment container
  * @req: segment request [in|out]
@@ -6226,10 +6255,10 @@ add_new_current_segment:
 
 		capacity = ssdfs_segment_blk_bmap_get_capacity(blk_bmap);
 
-		err = ssdfs_blk2off_table_allocate_extent(table,
-							  reserved_blks,
-							  capacity,
-							  extent);
+		err = ssdfs_segment_allocate_logical_extent(table, req,
+							    reserved_blks,
+							    capacity,
+							    extent);
 		if (err == -EAGAIN) {
 			struct completion *end;
 			end = &table->full_init_end;
@@ -6242,7 +6271,7 @@ add_new_current_segment:
 				goto finish_add_extent;
 			}
 
-			err = ssdfs_blk2off_table_allocate_extent(table,
+			err = ssdfs_segment_allocate_logical_extent(table, req,
 								reserved_blks,
 								capacity,
 								extent);
