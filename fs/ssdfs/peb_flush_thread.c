@@ -25326,7 +25326,7 @@ next_partial_step:
 			  pebc->parent_si->seg_id, pebc->peb_index,
 			  thread_state->err);
 #endif /* CONFIG_SSDFS_DEBUG */
-		err = ssdfs_process_error_state(pebc, err);
+		err = ssdfs_process_error_state(pebc, thread_state->err);
 
 #ifdef CONFIG_SSDFS_DEBUG
 		SSDFS_DBG("seg %llu, peb_index %u, unfinished_reqs %d\n",
