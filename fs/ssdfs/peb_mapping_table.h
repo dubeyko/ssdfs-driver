@@ -50,6 +50,7 @@ struct ssdfs_maptbl_flush_pair {
  * @lock: fragment lock
  * @state: fragment state
  * @erase_op_state: state of erase operation
+ * @expected_erases: number of erase operations expected by waiters
  * @fragment_id: fragment's ID in the whole sequence
  * @fragment_folios: count of memory folios in fragment
  * @start_leb: start LEB of fragment
@@ -74,6 +75,7 @@ struct ssdfs_maptbl_fragment_desc {
 	struct rw_semaphore lock;
 	atomic_t state;
 	atomic_t erase_op_state;
+	atomic_t expected_erases;
 
 	u32 fragment_id;
 	u32 fragment_folios;
@@ -152,6 +154,7 @@ struct ssdfs_maptbl_area {
  * @min_pre_erase_pebs: minimum number of PEBs in pre-erase state
  * @total_pre_erase_pebs: total number of PEBs in pre-erase state
  * @max_erase_ops: upper bound of erase operations for one iteration
+ * @erase_waiters: total number of threads are waiting for erase operation
  * @erase_ops_end_wq: wait queue of threads are waiting end of erase operation
  * @bmap_lock: dirty bitmap's lock
  * @dirty_bmap: bitmap of dirty fragments
@@ -184,6 +187,7 @@ struct ssdfs_peb_mapping_table {
 	atomic_t min_pre_erase_pebs;
 	atomic_t total_pre_erase_pebs;
 	atomic_t max_erase_ops;
+	atomic_t erase_waiters;
 	wait_queue_head_t erase_ops_end_wq;
 
 	atomic64_t last_peb_recover_cno;
@@ -831,6 +835,10 @@ int ssdfs_maptbl_erase_reserved_peb_now(struct ssdfs_fs_info *fsi,
 					u64 leb_id, u8 peb_type,
 					struct completion **end);
 int ssdfs_maptbl_erase_dirty_pebs_now(struct ssdfs_peb_mapping_table *tbl);
+int ssdfs_maptbl_register_erase_waiter(struct ssdfs_fs_info *fsi,
+					u64 leb_id);
+void ssdfs_maptbl_unregister_erase_waiter(struct ssdfs_fs_info *fsi,
+					  u64 leb_id);
 
 void ssdfs_debug_maptbl_object(struct ssdfs_peb_mapping_table *tbl);
 

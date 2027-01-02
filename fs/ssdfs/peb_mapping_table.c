@@ -537,6 +537,7 @@ int ssdfs_maptbl_create_fragment(struct ssdfs_fs_info *fsi, u32 index)
 	}
 
 	atomic_set(&ptr->erase_op_state, SSDFS_MAPTBL_NO_ERASE);
+	atomic_set(&ptr->expected_erases, 0);
 	atomic_set(&ptr->state, SSDFS_MAPTBL_FRAG_CREATED);
 
 	result = xa_store(&fsi->maptbl->desc_array, index, ptr, GFP_KERNEL);
@@ -1155,6 +1156,7 @@ int ssdfs_maptbl_create(struct ssdfs_fs_info *fsi)
 		   le16_to_cpu(fsi->vh->maptbl.pre_erase_pebs));
 	atomic_set(&ptr->total_pre_erase_pebs, 0);
 	atomic_set(&ptr->max_erase_ops, ptr->pebs_per_stripe);
+	atomic_set(&ptr->erase_waiters, 0);
 
 	init_waitqueue_head(&ptr->erase_ops_end_wq);
 

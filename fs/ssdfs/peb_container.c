@@ -4071,6 +4071,7 @@ int __ssdfs_peb_container_prepare_destination(struct ssdfs_peb_container *ptr)
 	u8 peb_migration_id;
 	int total_pre_erase_pebs = 0;
 	int number_of_tries = 0;
+	bool is_erase_waiter = false;
 	struct completion *end;
 	int err = 0;
 
@@ -4150,7 +4151,17 @@ int __ssdfs_peb_container_prepare_destination(struct ssdfs_peb_container *ptr)
 			  leb_id, ptr->peb_type);
 #endif /* CONFIG_SSDFS_DEBUG */
 		goto fail_prepare_destination;
-	} else if (err == -EBUSY && is_unmount_in_progress(si->fsi)) {
+	} else if (err == -EBUSY) {
+		err = ssdfs_maptbl_register_erase_waiter(fsi, leb_id);
+		if (unlikely(err)) {
+			SSDFS_ERR("fail to register erase waiter: "
+				  "leb_id %llu, err %d\n",
+				  leb_id, err);
+			goto fail_prepare_destination;
+		}
+
+		is_erase_waiter = true;
+
 do_erase_now:
 		err = ssdfs_maptbl_erase_dirty_pebs_now(fsi->maptbl);
 		if (unlikely(err)) {
@@ -4205,82 +4216,25 @@ do_erase_now:
 					  total_pre_erase_pebs,
 					  err);
 				goto fail_prepare_destination;
-			} else
-				goto do_erase_now;
-		} else if (unlikely(err)) {
-			SSDFS_ERR("fail to add migration PEB: "
-				  "leb_id %llu, peb_type %#x, "
-				  "err %d\n",
-				  leb_id, ptr->peb_type, err);
-			goto fail_prepare_destination;
-		}
-	} else if (err == -EBUSY) {
-		DEFINE_WAIT(wait);
-
-wait_erase_operation_end:
-#ifdef CONFIG_SSDFS_DEBUG
-		SSDFS_DBG("wait_erase_operation_end: "
-			  "leb_id %llu, peb_type %#x\n",
-			  leb_id, ptr->peb_type);
-#endif /* CONFIG_SSDFS_DEBUG */
-
-		wake_up_all(&fsi->maptbl->wait_queue);
-
-		ssdfs_peb_container_unlock(ptr);
-		{
-			u64 delay_ns = jiffies_to_nsecs(SSDFS_DEFAULT_TIMEOUT);
-			ktime_t timeout = ktime_add_ns(ktime_get(), delay_ns);
-			prepare_to_wait(&fsi->maptbl->erase_ops_end_wq, &wait,
-					TASK_INTERRUPTIBLE);
-			schedule_hrtimeout(&timeout, HRTIMER_MODE_ABS);
-			finish_wait(&fsi->maptbl->erase_ops_end_wq, &wait);
-		}
-		ssdfs_peb_container_lock(ptr);
-
-		err = ssdfs_maptbl_add_migration_peb(fsi, leb_id, ptr->peb_type,
-						     &pebr, &end);
-		if (err == -ENODATA) {
-#ifdef CONFIG_SSDFS_DEBUG
-			SSDFS_DBG("unable to find PEB for migration: "
-				  "leb_id %llu, peb_type %#x\n",
-				  leb_id, ptr->peb_type);
-#endif /* CONFIG_SSDFS_DEBUG */
-			goto fail_prepare_destination;
-		} else if (err == -EBUSY) {
-			/*
-			 * We still have pre-erased PEBs.
-			 * Let's wait more.
-			 */
-
-			if (number_of_tries == 0) {
-				total_pre_erase_pebs =
-					atomic_read(&tbl->total_pre_erase_pebs);
-				number_of_tries++;
 			} else {
-				int pre_erase_pebs;
+				DEFINE_WAIT(wait);
 
-				pre_erase_pebs =
-					atomic_read(&tbl->total_pre_erase_pebs);
+				/*
+				 * Another thread can erase dirty PEBs
+				 * of the fragment right now. Wait the end
+				 * of erase operation before the next try.
+				 * Otherwise, all tries are spent before
+				 * the end of erase operation.
+				 */
+				ssdfs_peb_container_unlock(ptr);
+				prepare_to_wait(&tbl->erase_ops_end_wq, &wait,
+						TASK_INTERRUPTIBLE);
+				schedule_timeout(HZ);
+				finish_wait(&tbl->erase_ops_end_wq, &wait);
+				ssdfs_peb_container_lock(ptr);
 
-				if (total_pre_erase_pebs > pre_erase_pebs &&
-				    number_of_tries > 0)
-					number_of_tries--;
-				else
-					number_of_tries++;
-
-				total_pre_erase_pebs =
-					atomic_read(&tbl->total_pre_erase_pebs);
+				goto do_erase_now;
 			}
-
-			if (number_of_tries >= SSDFS_MAX_NUMBER_OF_TRIES) {
-				err = -EFAULT;
-				SSDFS_ERR("fail to add migration PEB: "
-					  "leb_id %llu, peb_type %#x, "
-					  "err %d\n",
-					  leb_id, ptr->peb_type, err);
-				goto fail_prepare_destination;
-			} else
-				goto wait_erase_operation_end;
 		} else if (unlikely(err)) {
 			SSDFS_ERR("fail to add migration PEB: "
 				  "leb_id %llu, peb_type %#x, "
@@ -4294,6 +4248,11 @@ wait_erase_operation_end:
 			  "err %d\n",
 			  leb_id, ptr->peb_type, err);
 		goto fail_prepare_destination;
+	}
+
+	if (is_erase_waiter) {
+		ssdfs_maptbl_unregister_erase_waiter(fsi, leb_id);
+		is_erase_waiter = false;
 	}
 
 	items_state = atomic_read(&ptr->items_state);
@@ -4445,6 +4404,11 @@ finish_prepare_destination:
 	return 0;
 
 fail_prepare_destination:
+	if (is_erase_waiter) {
+		ssdfs_maptbl_unregister_erase_waiter(fsi, leb_id);
+		is_erase_waiter = false;
+	}
+
 	spin_lock(&si->migration.lock);
 
 	destination = &si->migration.array[SSDFS_CREATING_DESTINATION];

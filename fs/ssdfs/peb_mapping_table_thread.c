@@ -2138,6 +2138,8 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 	int state = SSDFS_MAPTBL_NO_ERASE;
 	int old_state;
 	int erased_pebs = 0;
+	int expected_erases = 0;
+	bool has_erase_waiters;
 	int i;
 	int err = 0;
 
@@ -2177,9 +2179,23 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 	fragments_count = tbl->fragments_count;
 	up_read(&tbl->tbl_lock);
 
+	/*
+	 * Some threads can wait for clean PEBs in particular fragments
+	 * (for example, the migration of mapping table's segment
+	 * during the flush of mapping table on unmount). The erase
+	 * operations are executed only for the fragments with waiters
+	 * in such case. It is possible to erase the dirty PEBs of
+	 * several fragments even during unmount because the number
+	 * of erase operations is limited by the number of waiters.
+	 * Otherwise, the usual logic is used.
+	 */
+	has_erase_waiters = atomic_read(&tbl->erase_waiters) > 0;
+
 #ifdef CONFIG_SSDFS_DEBUG
-	SSDFS_DBG("fragments_count %u, max_erase_ops %d\n",
-		  fragments_count, max_erase_ops);
+	SSDFS_DBG("fragments_count %u, max_erase_ops %d, "
+		  "erase_waiters %d\n",
+		  fragments_count, max_erase_ops,
+		  atomic_read(&tbl->erase_waiters));
 #endif /* CONFIG_SSDFS_DEBUG */
 
 	for (i = 0; i < fragments_count; i++) {
@@ -2198,6 +2214,15 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 			SSDFS_ERR("fail to get fragment descriptor: "
 				  "index %u\n", i);
 			goto finish_dirty_pebs_processing;
+		}
+
+		if (has_erase_waiters) {
+			expected_erases = atomic_read(&fdesc->expected_erases);
+			if (expected_erases <= 0) {
+				/* nobody waits for erase in the fragment */
+				up_read(&tbl->tbl_lock);
+				continue;
+			}
 		}
 
 		old_state = atomic_cmpxchg(&fdesc->erase_op_state,
@@ -2222,6 +2247,11 @@ int ssdfs_maptbl_process_dirty_pebs(struct ssdfs_peb_mapping_table *tbl,
 		erases_per_fragment = max_erase_ops - erased_pebs;
 		if (erases_per_fragment <= 0)
 			goto finish_dirty_pebs_processing;
+
+		if (has_erase_waiters) {
+			erases_per_fragment = min_t(int, erases_per_fragment,
+						    expected_erases);
+		}
 
 		err = ssdfs_maptbl_collect_dirty_pebs(tbl, i,
 					erases_per_fragment, array);
@@ -2301,6 +2331,28 @@ finish_dirty_pebs_processing:
 		}
 
 		up_read(&tbl->tbl_lock);
+
+		if (has_erase_waiters) {
+			if (is_ssdfs_maptbl_under_flush(fsi) &&
+			    !is_ssdfs_maptbl_start_migration(fsi)) {
+				err = -EBUSY;
+				SSDFS_DBG("mapping table is under flush\n");
+				goto finish_collect_dirty_pebs;
+			}
+
+			if (err == -EBUSY) {
+				/* current fragment is under erase */
+				err = 0;
+			}
+
+			if (err)
+				goto finish_collect_dirty_pebs;
+
+			if (erased_pebs >= max_erase_ops)
+				goto finish_collect_dirty_pebs;
+
+			continue;
+		}
 
 		if (is_unmount_in_progress(fsi))
 			goto finish_collect_dirty_pebs;
@@ -2904,6 +2956,109 @@ finish_erase_dirty_pebs:
 		ssdfs_map_thread_kfree(array.ptr);
 
 	return err;
+}
+
+/*
+ * ssdfs_maptbl_register_erase_waiter() - register waiter of erase operation
+ * @fsi: pointer on shared file system object
+ * @leb_id: LEB ID number
+ *
+ * This method registers the thread that waits for clean PEB in the fragment
+ * that describes @leb_id. If mapping table has waiters, then the erase
+ * operations are executed only for the fragments with waiters.
+ *
+ * RETURN:
+ * [success]
+ * [failure] - error code:
+ *
+ * %-ERANGE     - internal error.
+ */
+int ssdfs_maptbl_register_erase_waiter(struct ssdfs_fs_info *fsi,
+					u64 leb_id)
+{
+	struct ssdfs_peb_mapping_table *tbl;
+	struct ssdfs_maptbl_fragment_desc *fdesc;
+	int err = 0;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi || !fsi->maptbl);
+
+	SSDFS_DBG("leb_id %llu\n", leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	tbl = fsi->maptbl;
+
+	down_read(&tbl->tbl_lock);
+
+	fdesc = ssdfs_maptbl_get_fragment_descriptor(tbl, leb_id);
+	if (IS_ERR_OR_NULL(fdesc)) {
+		err = IS_ERR(fdesc) ? PTR_ERR(fdesc) : -ERANGE;
+		SSDFS_ERR("fail to get fragment descriptor: "
+			  "leb_id %llu, err %d\n",
+			  leb_id, err);
+		goto finish_register_waiter;
+	}
+
+	atomic_inc(&fdesc->expected_erases);
+	atomic_inc(&tbl->erase_waiters);
+
+#ifdef CONFIG_SSDFS_DEBUG
+	SSDFS_DBG("leb_id %llu, expected_erases %d, erase_waiters %d\n",
+		  leb_id, atomic_read(&fdesc->expected_erases),
+		  atomic_read(&tbl->erase_waiters));
+#endif /* CONFIG_SSDFS_DEBUG */
+
+finish_register_waiter:
+	up_read(&tbl->tbl_lock);
+
+	return err;
+}
+
+/*
+ * ssdfs_maptbl_unregister_erase_waiter() - unregister waiter of erase operation
+ * @fsi: pointer on shared file system object
+ * @leb_id: LEB ID number
+ *
+ * This method unregisters the thread that has been registered by
+ * ssdfs_maptbl_register_erase_waiter() for the same @leb_id.
+ */
+void ssdfs_maptbl_unregister_erase_waiter(struct ssdfs_fs_info *fsi,
+					  u64 leb_id)
+{
+	struct ssdfs_peb_mapping_table *tbl;
+	struct ssdfs_maptbl_fragment_desc *fdesc;
+
+#ifdef CONFIG_SSDFS_DEBUG
+	BUG_ON(!fsi || !fsi->maptbl);
+
+	SSDFS_DBG("leb_id %llu\n", leb_id);
+#endif /* CONFIG_SSDFS_DEBUG */
+
+	tbl = fsi->maptbl;
+
+	down_read(&tbl->tbl_lock);
+
+	fdesc = ssdfs_maptbl_get_fragment_descriptor(tbl, leb_id);
+	if (IS_ERR_OR_NULL(fdesc)) {
+		SSDFS_ERR("fail to get fragment descriptor: leb_id %llu\n",
+			  leb_id);
+		goto finish_unregister_waiter;
+	}
+
+	if (atomic_dec_return(&fdesc->expected_erases) < 0) {
+		SSDFS_WARN("invalid expected_erases: leb_id %llu\n",
+			   leb_id);
+		atomic_set(&fdesc->expected_erases, 0);
+	}
+
+	if (atomic_dec_return(&tbl->erase_waiters) < 0) {
+		SSDFS_WARN("invalid erase_waiters: leb_id %llu\n",
+			   leb_id);
+		atomic_set(&tbl->erase_waiters, 0);
+	}
+
+finish_unregister_waiter:
+	up_read(&tbl->tbl_lock);
 }
 
 #define MAPTBL_PTR(tbl) \
